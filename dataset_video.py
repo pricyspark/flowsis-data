@@ -13,10 +13,14 @@ import numpy as np
 from annotations import parse_bool, read_csv
 from dataset_schema import ImageRecord, ObjectRecord
 from masks import load_mask_bundle, mask2xywh
-from video_data import VideoLog, accepted_frame_run, resolve_path
+from video_data import VideoLog, accepted_frame_runs, resolve_path
 
 
-def build_video_rows(root: Path) -> tuple[list[ImageRecord], dict[str, int]]:
+def build_video_rows(
+    root: Path, *, min_frames: int = 1
+) -> tuple[list[ImageRecord], dict[str, int]]:
+    if min_frames < 1:
+        raise ValueError("Minimum video frames must be at least one.")
     manifest = root / "video_manifest.csv"
     if not manifest.exists():
         return [], {}
@@ -37,68 +41,77 @@ def build_video_rows(root: Path) -> tuple[list[ImageRecord], dict[str, int]]:
     skipped: Counter[str] = Counter()
     for video in videos:
         video_id = video["Video ID"]
-        print(f"Validating accepted frame run for {video_id}...", flush=True)
-        selected = accepted_frame_run(root, video, by_video[video_id], log)
-        skipped["video_outside_first_accepted_run"] += len(by_video[video_id]) - len(
-            selected
+        print(f"Validating accepted frame runs for {video_id}...", flush=True)
+        runs = accepted_frame_runs(
+            root, video, by_video[video_id], log, min_frames=min_frames
         )
-        for frame in selected:
-            mask_path = resolve_path(root, frame["Mask Path"])
-            bundle = load_mask_bundle(mask_path)
-            visibility = frame["Visibility"]
-            objects: list[ObjectRecord] = []
-            if visibility != "absent":
-                positive = bool(len(bundle.masks))
-                box = mask2xywh(bundle.masks[0]) if positive else None
-                confidence = float(frame["Annotation Confidence"])
-                if not math.isfinite(confidence) or not 0 <= confidence <= 1:
-                    raise ValueError(
-                        f"Invalid annotation confidence: {frame['Frame ID']}"
+        accepted_count = sum(
+            frame.get("Review Status") == "accepted"
+            and log.decisions.get(frame["Frame ID"]) == "accepted"
+            for frame in by_video[video_id]
+        )
+        selected_count = sum(map(len, runs))
+        skipped["video_not_accepted"] += len(by_video[video_id]) - accepted_count
+        skipped["video_below_min_frames"] += accepted_count - selected_count
+        for run in runs:
+            sequence_id = f"{video_id}:run-{run[0]['Frame Index']}"
+            for frame in run:
+                mask_path = resolve_path(root, frame["Mask Path"])
+                bundle = load_mask_bundle(mask_path)
+                visibility = frame["Visibility"]
+                objects: list[ObjectRecord] = []
+                if visibility != "absent":
+                    positive = bool(len(bundle.masks))
+                    box = mask2xywh(bundle.masks[0]) if positive else None
+                    confidence = float(frame["Annotation Confidence"])
+                    if not math.isfinite(confidence) or not 0 <= confidence <= 1:
+                        raise ValueError(
+                            f"Invalid annotation confidence: {frame['Frame ID']}"
+                        )
+                    objects.append(
+                        ObjectRecord(
+                            instance_id=f"tool-{video['Tool ID']}",
+                            track_id=f"tool-{video['Tool ID']}",
+                            area=float(np.count_nonzero(bundle.masks)) if positive else 0.0,
+                            bbox=box or [0, 0, 0, 0],
+                            category=-1,
+                            tool_name=video["Tool Name"],
+                            tool_class=video["Tool Class"],
+                            tool_id=video["Tool ID"],
+                            mask_path=str(mask_path),
+                            mask_index=int(frame["Mask Index"]),
+                            annotation_confidence=confidence,
+                            visibility=visibility,
+                            mask_valid=parse_bool(frame["Mask Valid"]),
+                            class_valid=parse_bool(frame["Class Valid"]),
+                            base_valid=parse_bool(frame["Base Valid"]),
+                            visible=parse_bool(frame["Visible"]),
+                            preferred_track=False,
+                        )
                     )
-                objects.append(
-                    ObjectRecord(
-                        instance_id=f"tool-{video['Tool ID']}",
-                        track_id=f"tool-{video['Tool ID']}",
-                        area=float(np.count_nonzero(bundle.masks)) if positive else 0.0,
-                        bbox=box or [0, 0, 0, 0],
-                        category=-1,
-                        tool_name=video["Tool Name"],
-                        tool_class=video["Tool Class"],
-                        tool_id=video["Tool ID"],
-                        mask_path=str(mask_path),
-                        mask_index=int(frame["Mask Index"]),
-                        annotation_confidence=confidence,
-                        visibility=visibility,
-                        mask_valid=parse_bool(frame["Mask Valid"]),
-                        class_valid=parse_bool(frame["Class Valid"]),
-                        base_valid=parse_bool(frame["Base Valid"]),
-                        visible=parse_bool(frame["Visible"]),
-                        preferred_track=False,
+                rows.append(
+                    ImageRecord(
+                        image_path=str(resolve_path(root, frame["Filepath"])),
+                        video_path="",  # Saved PNG is authoritative; do not decode the MP4.
+                        frame_index=int(frame["Frame Index"]),
+                        image_id=frame["Frame ID"],
+                        height=int(video["Height"]),
+                        width=int(video["Width"]),
+                        tool_ids=[video["Tool ID"]],
+                        sample_id="",
+                        capture_session_id=video["Capture Session ID"],
+                        source_type="video",
+                        video_id=video_id,
+                        sequence_id=sequence_id,
+                        timestamp_seconds=float(frame["Timestamp Seconds"]),
+                        mask_bundle_path=str(mask_path),
+                        base_eligible=(
+                            visibility in {"clear", "partial", "absent"}
+                            and not (bundle.ignore is not None and bundle.ignore.any())
+                        ),
+                        objects=objects,
                     )
                 )
-            rows.append(
-                ImageRecord(
-                    image_path=str(resolve_path(root, frame["Filepath"])),
-                    video_path="",  # Saved PNG is authoritative; do not decode the MP4.
-                    frame_index=int(frame["Frame Index"]),
-                    image_id=frame["Frame ID"],
-                    height=int(video["Height"]),
-                    width=int(video["Width"]),
-                    tool_ids=[video["Tool ID"]],
-                    sample_id="",
-                    capture_session_id=video["Capture Session ID"],
-                    source_type="video",
-                    video_id=video_id,
-                    sequence_id=video_id,
-                    timestamp_seconds=float(frame["Timestamp Seconds"]),
-                    mask_bundle_path=str(mask_path),
-                    base_eligible=(
-                        visibility in {"clear", "partial", "absent"}
-                        and not (bundle.ignore is not None and bundle.ignore.any())
-                    ),
-                    objects=objects,
-                )
-            )
     return rows, dict(skipped)
 
 
@@ -136,12 +149,13 @@ def split_video_sections(
     ) or not math.isclose(sum(sizes.values()), 1):
         raise ValueError("Split sizes must be nonnegative and sum to one.")
     active = [split for split, size in sizes.items() if size > 0]
-    by_video: dict[str, list[ImageRecord]] = defaultdict(list)
+    by_sequence: dict[str, list[ImageRecord]] = defaultdict(list)
     for row in rows:
-        by_video[row["video_id"]].append(row)
+        by_sequence[row["sequence_id"]].append(row)
     result, assignments, intervals = [], [], []
     generator = random.Random(seed)
-    for video_id, frames in sorted(by_video.items()):
+    for run_id, frames in sorted(by_sequence.items()):
+        video_id = frames[0]["video_id"]
         frames.sort(key=lambda row: row["frame_index"])
         if any(
             right["frame_index"] != left["frame_index"] + 1
@@ -152,7 +166,7 @@ def split_video_sections(
         if short_video_policy == "train" and any(
             count < min_frames for count in interval_sizes(smallest, sizes).values()
         ):
-            sequence_id = f"{video_id}:train-only"
+            sequence_id = f"{run_id}:train-only"
             for row in frames:
                 row["sequence_id"] = sequence_id
             result.extend(frames)
@@ -188,7 +202,7 @@ def split_video_sections(
             cursor = start
             for position, split in enumerate(order):
                 interval = frames[cursor : cursor + counts[split]]
-                sequence_id = f"{video_id}:section-{section}:{split}"
+                sequence_id = f"{run_id}:section-{section}:{split}"
                 for row in interval:
                     row["sequence_id"] = sequence_id
                 result.extend(interval)

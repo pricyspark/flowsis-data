@@ -88,14 +88,14 @@ def combined(source):
     return source
 
 
-def test_combined_export_references_assets_and_first_run(combined):
+def test_combined_export_references_assets_and_all_runs(combined):
     output = combined / "export"
     build_dataset(combined, output, validation_size=0, test_size=0)
     data = load_from_disk(output)["train"]
     videos = [row for row in data if row["video_id"]]
-    assert len(data) == 166
-    assert len(videos) == 160
-    assert {row["frame_index"] for row in videos} == set(range(2, 82))
+    assert len(data) == 168
+    assert len(videos) == 162
+    assert {row["frame_index"] for row in videos} == set(range(2, 82)) | {85}
     assert not list(output.rglob("*.png"))
     assert not list(output.rglob("*.npz"))
     for row in videos:
@@ -110,12 +110,25 @@ def test_combined_export_references_assets_and_first_run(combined):
             assert row["objects"][0]["track_id"].startswith("tool-")
             assert not row["objects"][0]["mask_valid"]
     report = json.loads((output / "build_report.json").read_text())
-    assert report["video_runs"]["v0"] == {
+    assert report["video_runs"]["v0:run-2"] == {
+        "video_id": "v0",
         "start_frame": 2,
         "end_frame": 81,
         "frames": 80,
     }
-    assert report["skipped"]["video_outside_first_accepted_run"] == 20
+    assert report["skipped"]["video_not_accepted"] == 18
+    assert report["video_runs"]["v0:run-85"] == {
+        "video_id": "v0",
+        "start_frame": 85,
+        "end_frame": 85,
+        "frames": 1,
+    }
+    assert report["video_selection"] == "all_contiguous_accepted_runs"
+    for video_id in ("v0", "v1"):
+        assert {row["sequence_id"] for row in videos if row["video_id"] == video_id} == {
+            f"{video_id}:run-2",
+            f"{video_id}:run-85",
+        }
 
 
 def test_section_splits_preserve_intervals_and_report_gaps(combined):
@@ -123,6 +136,7 @@ def test_section_splits_preserve_intervals_and_report_gaps(combined):
         combined,
         combined / "sections",
         video_sections=2,
+        min_video_frames=2,
         validation_size=0.25,
         test_size=0.25,
         split_gap=2,
@@ -150,19 +164,34 @@ def test_section_splits_preserve_intervals_and_report_gaps(combined):
         )
 
 
-def test_changed_selected_assets_rejected_but_later_runs_ignored(combined):
+@pytest.mark.parametrize("frame_id", ["v0:2", "v0:85"])
+def test_changed_assets_in_any_retained_run_rejected(combined, frame_id):
     frames = read_csv(combined / "video_frame_manifest.csv")
-    excluded = next(row for row in frames if row["Frame ID"] == "v0:85")
-    (combined / excluded["Filepath"]).write_bytes(b"excluded asset is irrelevant")
-    rows, _, _ = build_rows(combined, include_videos=True)
-    assert len(rows) == 166
-    selected = next(row for row in frames if row["Frame ID"] == "v0:2")
+    selected = next(row for row in frames if row["Frame ID"] == frame_id)
     (combined / selected["Filepath"]).write_bytes(b"changed")
     with pytest.raises(ValueError, match="changed"):
         build_rows(combined, include_videos=True)
 
 
-def test_image_style_export_uses_the_same_first_run(combined):
+@pytest.mark.parametrize("minimum, expected", [(1, 162), (2, 160), (80, 160), (81, 0)])
+def test_min_video_frames_filters_each_run(combined, minimum, expected):
+    frames = read_csv(combined / "video_frame_manifest.csv")
+    if minimum > 1:
+        excluded = next(row for row in frames if row["Frame ID"] == "v0:85")
+        (combined / excluded["Filepath"]).write_bytes(b"short run is not exported")
+    rows, _, skipped = build_rows(combined, include_videos=True, min_video_frames=minimum)
+    assert sum(bool(row["video_id"]) for row in rows) == expected
+    assert skipped["video_below_min_frames"] == 162 - expected
+
+
+@pytest.mark.parametrize("minimum", [0, -1])
+def test_invalid_minimum_frames_rejected(combined, minimum):
+    with pytest.raises(ValueError, match="Minimum video frames"):
+        build_dataset(combined, combined / "invalid", min_video_frames=minimum)
+
+
+@pytest.mark.parametrize("minimum, expected", [(1, 158), (2, 156)])
+def test_image_style_export_uses_all_runs_and_minimum(combined, minimum, expected):
     output = combined / "snapshot"
     export_video_training(
         argparse.Namespace(
@@ -173,14 +202,21 @@ def test_image_style_export_uses_the_same_first_run(combined):
             video=None,
             video_id=None,
             replace=False,
+            min_video_frames=minimum,
         )
     )
     exported = read_csv(output / "image_manifest.csv")
-    assert len(exported) == 156  # Two severe/occluded exclusions per video.
-    assert all(2 <= int(row["Frame Index"]) <= 81 for row in exported)
+    assert len(exported) == expected  # Two severe/occluded exclusions per video.
+    assert {int(row["Frame Index"]) for row in exported} == (
+        set(range(2, 82)) - {5, 6} | ({85} if minimum == 1 else set())
+    )
+    for row in exported:
+        start = 85 if row["Frame Index"] == "85" else 2
+        assert row["Sequence ID"] == f"{row['Video ID']}:run-{start}"
     # The snapshot also remains consumable by the local builder, retaining ordering.
     rows, _, _ = build_rows(output)
-    assert len(rows) == 156
+    assert len(rows) == expected
+    assert {row["sequence_id"] for row in rows} == {row["Sequence ID"] for row in exported}
     assert all(row["video_id"] and row["frame_index"] >= 2 for row in rows)
 
 
@@ -192,12 +228,36 @@ def test_short_runs_can_be_kept_in_training_with_explicit_report(combined):
         if name != "train"
         for row in split
     )
-    assert sum(bool(row["video_id"]) for row in result["train"]) == 160
+    assert sum(bool(row["video_id"]) for row in result["train"]) == 162
     report = json.loads((combined / "short-train/build_report.json").read_text())
     assert all(
         interval["reason"] == "too_short_for_section_holdouts"
         for interval in report["video_intervals"]
     )
+
+
+def test_review_gap_creates_independent_section_sequences(combined):
+    # A newer review decision breaks a run even if the manifest still says accepted.
+    VideoLog(combined / "video_review.jsonl").append("v0:42", "pending")
+    result = build_dataset(
+        combined,
+        combined / "review-gap",
+        video_sections=1,
+        min_video_frames=2,
+        validation_size=0.25,
+        test_size=0.25,
+        min_interval_frames=2,
+    )
+    sequences = {}
+    for subset in result.values():
+        for row in subset:
+            if row["video_id"]:
+                sequences.setdefault(row["sequence_id"], []).append(row["frame_index"])
+    assert len(sequences) == 9
+    for indices in sequences.values():
+        assert indices == list(range(min(indices), max(indices) + 1))
+    report = json.loads((combined / "review-gap/build_report.json").read_text())
+    assert set(report["video_runs"]) == {"v0:run-2", "v0:run-43", "v1:run-2"}
 
 
 def test_session_splits_keep_still_and_video_captures_together(combined):

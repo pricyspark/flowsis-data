@@ -1693,7 +1693,7 @@ Use `python annotate.py --help` and each command's `--help` for options.
 ### Build training data
 
 Use the repository's shared dataset builder from the repository root; see
-[Build a temporary model dataset](#build-a-temporary-model-dataset) below.
+[Shared image and video dataset](#shared-image-and-video-dataset) below.
 The builder includes reviewed video runs by default; `--no-include-videos` retains a still-only export.
 
 Run annotation tests without downloading model weights:
@@ -1718,248 +1718,80 @@ rm -rf flowsis-data
 
 ## Shared image and video dataset
 
-Build one dataset for both model stages, without copying images, frames, or masks:
+Build a shared Hugging Face `DatasetDict` for base and temporal training from
+reviewed images and videos under `data/`. Run from the repository root with the
+updated environment installed. **Recommended development build:**
 
 ```shell
-python build_dataset.py --output-path exports/combined-dataset
+python build_dataset.py \
+  --output-path exports/combined-sections \
+  --label-fields tool_class \
+  --split-by sample \
+  --include-videos \
+  --min-video-frames 8 \
+  --video-sections 1 \
+  --split-gap 16 \
+  --min-interval-frames 8 \
+  --short-video-policy train \
+  --validation-size 0.15 \
+  --test-size 0.15 \
+  --clip-lengths 4 8 16 32 64 \
+  --seed 42
 ```
 
-Video input is each video's **earliest contiguous accepted run**. Leading
-unaccepted frames are skipped; the run ends at the first subsequent unaccepted
-frame. Acceptance must agree between the frame manifest and review log, and the
-selected assets must still match their reviewed versions. Later accepted runs
-are excluded for now. Frame indices and presentation timestamps remain unchanged.
-Use `--no-include-videos` for a still-only build.
+Key settings and checks:
 
-The export contains shared class ordering, source type, physical tools, capture
-sessions, video/frame IDs, timestamps, interval IDs, mask paths, validity flags,
-and `base_eligible`. Severe and fully occluded frames remain available to temporal
-training, while base training filters them out. Absent frames are valid base
-negatives. Video identity and physical tools survive even when a frame has no
-visible instances. Asset paths are relative to the dataset directory; preserve
-the layout when moving the repository. No original MP4 is needed by either
-training view of this export.
+- **Labels and stills:** `tool_class` gives broad labels such as "scissors".
+  Still images are grouped by Sample ID; images without one are excluded.
+  The same physical tools may appear in multiple splits.
+- **Video intervals:** every contiguous accepted run of at least 8 frames is
+  eligible. `--video-sections 1` treats each run as one section and allocates
+  contiguous train/validation/test intervals within it, targeting 70%/15%/15%.
+  Split order is seeded, with 16 frames excluded between splits and at least
+  8 frames per interval. Runs too short for those intervals stay entirely in
+  training. Temporal clips cannot cross gaps or interval boundaries.
+- **Evaluation:** these video holdouts measure performance within familiar
+  recordings. For independent evaluation, set `--video-sections 0` and choose
+  `--split-by sample` (whole videos), `session`, or `tool`. Grouping and training
+  class coverage can make actual proportions differ from the targets.
+- **Report:** inspect `build_report.json` for actual split sizes, missing classes,
+  exclusions, short-run fallbacks, interval boundaries, and usable clip counts.
+  `--clip-lengths` and `--clip-strides` only configure those counts; training
+  chooses its own clip geometry. The default report strides are 1, 2, and 3;
+  an 8-frame clip at stride 3 needs 22 contiguous frames.
 
-Splits are static and shared by both training stages. The default `--split-by tool`
-keeps connected physical tools and image samples together. `--split-by session`
-groups capture sessions, samples, and complete videos. `--split-by sample` groups
-image samples and complete videos, allowing the same physical tools in different
-splits. In sample-based modes, still images without sample IDs are excluded.
+Only accepted, reviewed assets are included. Positive still images require all
+instances to be suitable for base training and no ignore pixels; explicit
+accepted background images require an empty mask bundle. Video acceptance must
+agree between the manifest and review log, with assets matching their reviewed
+versions. Severe and fully occluded frames remain available for temporal training
+but are excluded from the base view. Broken accepted annotations or overlapping
+masks stop the build; overlap findings are written beside the output as
+`.mask-audit.json`.
 
-For within-video development, split every accepted run into approximately equal
-sections, then allocate contiguous train/validation/test intervals in each:
+Exports under `exports/` are ignored by Git and separate from the DVC source data.
+They reference saved images, frames, and NPZ masks through relative paths; they do
+not copy assets or require original MP4s. Preserve the repository layout when
+moving an export, and use `flowsis.data.loaders.load_local_dataset(path)` to
+resolve paths in Python. Add `--force` to replace an existing output after a
+successful build. Keep the export and source annotations fixed for an experiment:
+rebuilding after review changes can change split assignments.
 
-```shell
-python build_dataset.py --output-path exports/combined-sections \
-  --video-sections 3 --split-gap 8 --min-interval-frames 8
-```
-
-Split order rotates across sections with a seeded initial offset. `--split-gap`
-excludes that many frames between different splits inside a section. Every
-interval has a distinct ID; snippets cannot cross sections even when the same
-split touches both sides of a boundary. Still images use sample grouping in this
-mode. Short videos that cannot supply the requested minimum frames per interval
-stay entirely in training and are flagged in the report. Use
-`--short-video-policy error` to reject such builds instead.
-
-Section splits measure performance within familiar recordings; use whole-video,
-session, or tool holdouts for independent evaluation. Assign the split before
-base training: temporal holdout frames must never enter base training or replay.
-Rebuilding after accepting more frames can change splits, so keep the original
-export fixed for an experiment. The source assets are external references, not
-an immutable snapshot; re-export and re-evaluate if annotations change.
-
-`build_report.json` lists selected runs, excluded frames, interval boundaries,
-short-video fallbacks, classes, base-eligible counts, and usable snippet counts.
-`--clip-lengths 4 8 --clip-strides 1 2 3` controls the geometries counted in the
-report, not training. An 8-frame clip at stride 3 needs a 22-frame interval;
-check the report for the geometries you intend to train on.
-
-In the neighboring flowsis repo, train both stages from this same path:
+Train both stages from this same export in the neighboring `flowsis` repository:
 
 ```shell
-flowsis-train-base --dataset-path ../flowsis-data/exports/combined-dataset \
+flowsis-train-base --dataset-path ../flowsis-data/exports/combined-sections \
   --text-embeddings-dir path/to/embeddings --video-fraction 0.5
-flowsis-train-temporal --dataset-path ../flowsis-data/exports/combined-dataset \
+flowsis-train-temporal --dataset-path ../flowsis-data/exports/combined-sections \
   --base-model outputs/base/best
 ```
 
-The base trainer samples dynamically with replacement. `--video-fraction 0.5`
-assigns half the expected draws to each source when both are present. Within
-stills, capture samples receive equal total probability; within videos, each
-video receives equal total probability, then its frames are sampled uniformly.
-With only one source, that source receives all draws. `--samples-per-epoch`
-controls the training draw count; by default it equals the eligible row count.
-These probabilities are independent of annotation-confidence loss weights.
+Generate text embeddings from the export's ordered class labels before base
+training. Both stages must respect the saved splits; temporal holdout frames
+must never enter base training or replay.
 
-The temporal trainer samples videos uniformly among those eligible for each clip
-geometry, then valid starts inside their assigned intervals. It reads saved PNGs
-and NPZs directly, with one shared spatial transform per clip. Validation uses a
-fixed, evenly spread snippet schedule and reports overall and per-video losses.
-Set `--validation-batches` and `--batches-per-epoch` high enough to cover all
-eligible validation videos. Legacy MP4-based temporal datasets still load.
-
-## Build a temporary model dataset
-
-The shared dataset builder lives here in `build_dataset.py` and reads image and
-video manifests plus their review logs from `data/` by default. Use `--root PATH` to select another dataset directory.
-Install the updated environment above, which includes Hugging Face `datasets`:
-
-```shell
-python build_dataset.py
-```
-
-The output is a Hugging Face `DatasetDict` at `exports/segmentation-dataset`, with
-train, validation, and test splits targeting 70%/15%/15%. The generated files are
-ignored by Git and live outside the DVC source dataset. To choose another destination or proportions:
-
-```shell
-python build_dataset.py --output-path exports/experiment-dataset --validation-size 0.15 --test-size 0.15 --seed 42
-```
-
-The builder refuses to replace an existing output directory unless `--force`
-is supplied:
-
-```shell
-python build_dataset.py --force
-```
-
-This replaces the dataset at `--output-path` (default
-`exports/segmentation-dataset`). The replacement is built and saved in a temporary
-directory first, preserving the existing dataset if validation or saving fails.
-Source image, mask, and raw-image directories cannot be used as output paths.
-
-Each image keeps
-all its mask instances, physical identities, class labels, and original mask
-indices. It uses the schema consumed by `flowsis.data.loaders` and the existing
-multi-instance training collators, so no loader conversion is required. Images
-and NPZ masks use paths relative to the dataset directory. Move this repository
-as a unit so the dataset, images, and masks keep their relative layout. Model
-commands resolve these paths when opening the dataset. Python callers should
-use `flowsis.data.loaders.load_local_dataset(path)`; `datasets.load_from_disk`
-returns the stored relative paths without resolving them. `asset_paths.json`
-versions this path convention. This is an export with external assets, rather
-than a self-contained copy of all images and masks.
-
-Images must have a latest review decision of `accepted`. With `--split-by tool`,
-images without a Sample ID remain eligible and are grouped by their Tool IDs.
-With `--split-by sample`, images without a Sample ID are excluded, even if they
-have valid masks; the report counts them under `skipped.missing_sample_id`.
-Positive images require
-all instances to have complete, reviewed, visible, class-valid and base-valid masks.
-Images with ignore pixels or any instance unsuitable for base training are
-excluded as a whole to avoid teaching the model that an unlabelled tool is
-background. Pending and skipped images are excluded. Accepted images with broken
-mask references, identities, dimensions, or bounding boxes stop the build.
-Video runs follow the shared export policy described above and preserve temporal-only supervision.
-
-Explicitly accepted background images are also supported. The annotation
-workflow must save an empty mask bundle at the canonical path below
-`masks/images/`, matching the image dimensions and with no ignore pixels. Missing
-annotations alone never imply background. No background images are synthesized.
-Object `area` is the foreground pixel count in its visible mask, rather than
-bounding-box area; model augmentations recompute it from the transformed mask.
-
-By default, `--split-by tool` groups by **physical Tool ID and Sample ID**, not
-capture session.
-Multi-tool images connect all their Tool IDs, keeping those tools in the same
-split as their single-tool captures. All views of a sample stay together.
-Capture Session ID remains available as metadata. Because whole connected groups
-stay together, achieved split sizes can differ from the requested proportions.
-Before allocating holdouts, the splitter reserves complete groups that cover
-every exported class in training, prioritizing rare classes. A class confined
-to one group forces that group into training. Training coverage and group
-integrity take precedence over requested fractions; this can leave requested
-holdouts empty. Empty splits are omitted from the saved dataset and listed in
-`empty_splits` in `build_report.json`. This guarantees that validation and test
-contain no classes absent from training. A positive training fraction is required.
-
-To split by **Sample ID only**, allowing the same physical tools to appear in
-different splits, use:
-
-```shell
-python build_dataset.py --split-by sample --force
-```
-
-All views sharing a Sample ID stay together in either mode. Sample-based
-splitting shuffles sample groups with the requested seed before assigning them
-by target image counts. It can improve class coverage when a class has only one
-physical tool captured in several samples. Training class coverage is enforced
-in both splitting modes. The report records `split_by`, grouping fields,
-`split_policy`, sample counts, and `classes_absent` for each requested split.
-Classes with one sample can be trained but have no independent evaluation;
-two samples can support train/validation without forcing a test example.
-The holdouts assess known classes. Unknown-class rejection needs a separately
-defined evaluation protocol; a fixed-class detector cannot predict new labels.
-
-The export always preserves object-level `tool_class` and `tool_name`, regardless
-of which fields define `category`. Select ordered label fields at build time:
-
-```shell
-# Broad labels, such as "scissors"
-python build_dataset.py --split-by sample --label-fields tool_class --output-path exports/coarse-dataset
-
-# Default specific labels, such as "iris scissors"
-python build_dataset.py --split-by sample --label-fields tool_name tool_class --output-path exports/specific-dataset
-```
-
-`--label-fields` accepts an ordered, nonempty selection of distinct fields
-(`tool_name`, `tool_class`), rather than a fixed menu of labeling modes. Values
-are joined with spaces, blank values are skipped, and repeated suffixes are
-avoided ("iris scissors" plus "scissors" stays "iris scissors"). Objects whose
-selected fields are all blank stop the export. Labels are sorted for stable
-category IDs, and the chosen fields are recorded in `build_report.json`.
-Rebuild and retrain after changing label fields: class IDs, training coverage,
-and split assignments may change. Prompt generation is a separate downstream
-step and must use the resulting ordered labels.
-
-Before building, still-image bundles under `masks/` (excluding `masks/videos/`)
-are checked for pixel overlap, including bundles outside the accepted subset.
-Video masks are validated only within the selected accepted runs. A single shared pixel stops the
-build and writes a `.mask-audit.json` report beside the requested output. No masks
-are silently trimmed. A successful output includes `build_report.json`, listing
-mask audit counts, excluded images, class coverage, and actual split sizes.
-
-Train from the model repository using the new dataset:
-
-```shell
-cd ../flowsis
-flowsis-train-base --dataset-path ../flowsis-data/exports/segmentation-dataset --text-embeddings-dir path/to/embeddings
-# Or train the detector:
-flowsis-train-detector --dataset-path ../flowsis-data/exports/segmentation-dataset
-```
-
-For base training, generate text embeddings for the new dataset's class labels
-using the model repository's prompt/embedding workflow, and replace
-`path/to/embeddings` with that directory. Embeddings for the previous dataset
-may not match the collected tool labels.
-
-The updated model training and augmentation preview commands default to 0–45°
-of extra rotation, since the collected views already cover the full circle.
-Synthetic overlap stays enabled with a 25% chance of one additional source image
-before visibility/severity filtering. An added image may contain several tools.
-These defaults correspond to `--rotation-min-degrees 0 --rotation-max-degrees 45
---overlap-min-overlays 0 --overlap-max-overlays 1 --overlap-p 0.25`.
-Validation and test views do not receive synthetic overlap or random rotation.
-
-The export stores image-level `tool_ids` and per-object `tool_id`, with no
-singular image-level tool field. Each object retains the manifest's `instance_id`
-(scoped to its source image) and its bundle's `mask_index`. The mask loader adds
-`source_image_id` at runtime so instances remain traceable after synthetic
-compositing. Image/object `modified` flags are initialized by the loaders and
-updated by augmentation; they are not persisted. `video_path` and `frame_index`
-remain for the shared image/video loader, and per-object `mask_path` remains for
-explicit mask references. Base-model training samples Sample IDs with equal
-total weight across their views; images without a Sample ID stand alone.
-Detector-only training retains its existing image-shuffling policy.
-
-`Base Valid` is an annotation eligibility flag, not an additional target tensor.
-It controls whether an annotation can supervise the base detector/segmentation
-model using its class, bounding box, and visible mask. The current annotation
-workflow sets it identically to `Class Valid`. Ignore regions are explicitly
-reviewer-marked uncertain pixels; ordinary background and occluded pixels owned
-by another tool are valid negatives for the target tool. Synthetic overlap
-computes visible masks rather than automatically creating ignore regions.
+For other options, use `python build_dataset.py --help` or see
+[build_dataset.py](build_dataset.py) and [dataset_video.py](dataset_video.py).
 
 ## Deferred work: partial supervision
 

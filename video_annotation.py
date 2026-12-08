@@ -1329,3 +1329,9 @@ def add_video_commands(
         help="Replace a previous training export after annotation changes.",
     )
     export.add_argument("--output-dir", type=Path, default=Path("video_training"))
+    export.add_argument(
+        "--min-video-frames",
+        type=int,
+        default=1,
+        help="Exclude accepted runs shorter than this many frames before base filtering.",
+    )

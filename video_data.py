@@ -588,26 +588,37 @@ def validate_video_frames(
                 )
 
 
-def accepted_frame_run(
-    root: Path, video: dict[str, str], frames: list[dict[str, str]], log: VideoLog
-) -> list[dict[str, str]]:
-    """Validate and return only the earliest contiguous run accepted in both sources."""
+def accepted_frame_runs(
+    root: Path,
+    video: dict[str, str],
+    frames: list[dict[str, str]],
+    log: VideoLog,
+    *,
+    min_frames: int = 1,
+) -> list[list[dict[str, str]]]:
+    """Return separate contiguous accepted runs, validating only retained assets."""
+    if min_frames < 1:
+        raise ValueError("Minimum video frames must be at least one.")
     ordered = sorted(frames, key=lambda row: int(row["Frame Index"]))
-    selected: list[dict[str, str]] = []
+    runs: list[list[dict[str, str]]] = []
+    current: list[dict[str, str]] = []
     for row in ordered:
         if (
             row.get("Review Status") != "accepted"
             or log.decisions.get(row["Frame ID"]) != "accepted"
         ):
-            if selected:
-                break
+            current = []
             continue
-        selected.append(row)
+        if not current or int(row["Frame Index"]) != int(current[-1]["Frame Index"]) + 1:
+            current = []
+            runs.append(current)
+        current.append(row)
+    runs = [run for run in runs if len(run) >= min_frames]
+    selected = [row for run in runs for row in run]
     if not selected:
         return []
     selected_ids = {row["Frame ID"] for row in selected}
-    # Extraction structure still covers the complete video, but annotations outside
-    # the chosen run are irrelevant to this dataset version.
+    # Check the complete extraction structure, but only retained annotations.
     checked = [
         (
             row
@@ -622,4 +633,4 @@ def accepted_frame_run(
         image = read_frame(root, row)
         if image.size != (int(video["Width"]), int(video["Height"])):
             raise ValueError(f"Frame dimensions disagree for {row['Frame ID']}")
-    return selected
+    return runs

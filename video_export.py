@@ -13,7 +13,7 @@ from video_data import (
     file_hash,
     resolve_path,
     select_videos,
-    accepted_frame_run,
+    accepted_frame_runs,
 )
 
 
@@ -40,6 +40,9 @@ def snapshot_file(source: Path, destination: Path, replace: bool) -> None:
 
 
 def export_video_training(args: argparse.Namespace) -> None:
+    min_frames = getattr(args, "min_video_frames", 1)
+    if min_frames < 1:
+        raise ValueError("Minimum video frames must be at least one.")
     root = args.manifest.parent.resolve()
     output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -51,57 +54,64 @@ def export_video_training(args: argparse.Namespace) -> None:
     accepted: list[str] = []
     for _, video in select_videos(args, videos):
         selected = [row for row in frames if row["Video ID"] == video["Video ID"]]
-        for row in accepted_frame_run(root, video, selected, log):
-            # Fully hidden tools and class-invalid severe masks are excluded from this base training export.
-            if row["Visibility"] in {"occluded", "severe"}:
-                continue
-            name = f"{int(row['Frame Index']):06d}"
-            image_path = Path("images") / video["Video ID"] / f"{name}.png"
-            mask_path = Path("masks/images") / video["Video ID"] / f"{name}.npz"
-            snapshot_file(
-                resolve_path(root, row["Filepath"]), output / image_path, args.replace
-            )
-            snapshot_file(
-                resolve_path(root, row["Mask Path"]), output / mask_path, args.replace
-            )
-            images.append(
-                {
-                    "Image ID": row["Frame ID"],
-                    "Tool IDs": video["Tool ID"],
-                    "Filepath": image_path.as_posix(),
-                    "Sample ID": "",
-                    "Angle": "",
-                    CAPTURE_SESSION_FIELD: video[CAPTURE_SESSION_FIELD],
-                    "Video ID": video["Video ID"],
-                    "Frame Index": row["Frame Index"],
-                    "Timestamp Seconds": row["Timestamp Seconds"],
-                }
-            )
-            obj = dict.fromkeys(IMAGE_OBJECT_FIELDS, "")
-            obj.update(
-                {
-                    field: video.get(field, "")
-                    for field in (
-                        "Tool ID", "Tool Class", "Tool Name", "Manufacturer", "Confidence"
-                    )
-                }
-            )
-            obj.update(
-                {
-                    "Image ID": row["Frame ID"],
-                    "Instance ID": f"tool-{video['Tool ID']}",
-                    "Filepath": image_path.as_posix(),
-                }
-            )
-            if row["Visibility"] != "absent":
-                obj.update(
-                    {field: row[field] for field in IMAGE_OBJECT_FIELDS if field in row}
+        for run in accepted_frame_runs(root, video, selected, log, min_frames=min_frames):
+            sequence_id = f"{video['Video ID']}:run-{run[0]['Frame Index']}"
+            for row in run:
+                # Fully hidden tools and class-invalid severe masks are excluded from this base training export.
+                if row["Visibility"] in {"occluded", "severe"}:
+                    continue
+                name = f"{int(row['Frame Index']):06d}"
+                image_path = Path("images") / video["Video ID"] / f"{name}.png"
+                mask_path = Path("masks/images") / video["Video ID"] / f"{name}.npz"
+                snapshot_file(
+                    resolve_path(root, row["Filepath"]), output / image_path, args.replace
                 )
-                obj["Mask Path"] = mask_path.as_posix()
-                obj["Filepath"] = image_path.as_posix()
-                obj["Visibility"] = row["Visibility"]
-            objects.append(obj)
-            accepted.append(row["Frame ID"])
+                snapshot_file(
+                    resolve_path(root, row["Mask Path"]), output / mask_path, args.replace
+                )
+                images.append(
+                    {
+                        "Image ID": row["Frame ID"],
+                        "Tool IDs": video["Tool ID"],
+                        "Filepath": image_path.as_posix(),
+                        "Sample ID": "",
+                        "Angle": "",
+                        CAPTURE_SESSION_FIELD: video[CAPTURE_SESSION_FIELD],
+                        "Video ID": video["Video ID"],
+                        "Sequence ID": sequence_id,
+                        "Frame Index": row["Frame Index"],
+                        "Timestamp Seconds": row["Timestamp Seconds"],
+                    }
+                )
+                obj = dict.fromkeys(IMAGE_OBJECT_FIELDS, "")
+                obj.update(
+                    {
+                        field: video.get(field, "")
+                        for field in (
+                            "Tool ID",
+                            "Tool Class",
+                            "Tool Name",
+                            "Manufacturer",
+                            "Confidence",
+                        )
+                    }
+                )
+                obj.update(
+                    {
+                        "Image ID": row["Frame ID"],
+                        "Instance ID": f"tool-{video['Tool ID']}",
+                        "Filepath": image_path.as_posix(),
+                    }
+                )
+                if row["Visibility"] != "absent":
+                    obj.update(
+                        {field: row[field] for field in IMAGE_OBJECT_FIELDS if field in row}
+                    )
+                    obj["Mask Path"] = mask_path.as_posix()
+                    obj["Filepath"] = image_path.as_posix()
+                    obj["Visibility"] = row["Visibility"]
+                objects.append(obj)
+                accepted.append(row["Frame ID"])
     if not images:
         raise ValueError("No accepted, base-valid video frames to export.")
     fields = (
@@ -112,6 +122,7 @@ def export_video_training(args: argparse.Namespace) -> None:
         "Image ID",
         CAPTURE_SESSION_FIELD,
         "Video ID",
+        "Sequence ID",
         "Frame Index",
         "Timestamp Seconds",
     )

@@ -71,7 +71,10 @@ def build_rows(
     split_by: Literal["tool", "sample", "session"] = "tool",
     label_fields: tuple[str, ...] = LABEL_FIELDS,
     include_videos: bool = False,
+    min_video_frames: int = 1,
 ) -> tuple[list[ImageRecord], list[str], dict[str, int]]:
+    if min_video_frames < 1:
+        raise ValueError("Minimum video frames must be at least one.")
     if split_by not in {"tool", "sample", "session"}:
         raise ValueError("split_by must be 'tool', 'sample', or 'session'.")
     if (
@@ -146,7 +149,7 @@ def build_rows(
                 ImageRecord(
                     source_type="video" if image.get("Video ID") else "image",
                     video_id=image.get("Video ID", ""),
-                    sequence_id=image.get("Video ID", ""),
+                    sequence_id=image.get("Sequence ID") or image.get("Video ID", ""),
                     timestamp_seconds=float(image.get("Timestamp Seconds") or -1),
                     mask_bundle_path=str(empty_path.resolve()),
                     base_eligible=True,
@@ -247,7 +250,7 @@ def build_rows(
             ImageRecord(
                 source_type="video" if image.get("Video ID") else "image",
                 video_id=image.get("Video ID", ""),
-                sequence_id=image.get("Video ID", ""),
+                sequence_id=image.get("Sequence ID") or image.get("Video ID", ""),
                 timestamp_seconds=float(image.get("Timestamp Seconds") or -1),
                 mask_bundle_path=str(path),
                 base_eligible=True,
@@ -264,7 +267,7 @@ def build_rows(
             )
         )
     if include_videos:
-        video_rows, video_skipped = build_video_rows(root)
+        video_rows, video_skipped = build_video_rows(root, min_frames=min_video_frames)
         rows.extend(video_rows)
         skipped.update(video_skipped)
     ids = [row["image_id"] for row in rows]
@@ -403,6 +406,7 @@ def build_dataset(
     unseen_tool_ids: list[str] | None = None,
     label_fields: tuple[str, ...] = LABEL_FIELDS,
     include_videos: bool = True,
+    min_video_frames: int = 1,
     video_sections: int = 0,
     split_gap: int = 0,
     min_interval_frames: int = 8,
@@ -463,6 +467,7 @@ def build_dataset(
         ),
         label_fields=label_fields,
         include_videos=include_videos,
+        min_video_frames=min_video_frames,
     )
     sizes = {
         "train": 1 - validation_size - test_size,
@@ -473,8 +478,9 @@ def build_dataset(
     for row in rows:
         if row["video_id"]:
             run = video_runs.setdefault(
-                row["video_id"],
+                row["sequence_id"],
                 {
+                    "video_id": row["video_id"],
                     "start_frame": row["frame_index"],
                     "end_frame": row["frame_index"],
                     "frames": 0,
@@ -580,7 +586,8 @@ def build_dataset(
         "video_runs": video_runs,
         "section_gap_frames_excluded": sum(run["frames"] for run in video_runs.values())
         - sum(bool(row["video_id"]) for row in rows),
-        "video_selection": "first_contiguous_accepted_run",
+        "video_selection": "all_contiguous_accepted_runs",
+        "min_video_frames": min_video_frames,
         "include_videos": include_videos,
         "sampling": "Dynamic in trainer; no frame subsampling during export.",
         "split_grouping": (
@@ -622,7 +629,7 @@ def build_dataset(
         ],
         "skipped": skipped,
         "mask_audit": audit,
-        "video_mask_audit": "Selected accepted runs validated separately; later annotations excluded.",
+        "video_mask_audit": "All retained accepted runs validated; short runs excluded.",
         "splits": split_summary,
         "temporal_empty_splits": [
             name
@@ -735,6 +742,12 @@ def main() -> None:
         "--include-videos", action=argparse.BooleanOptionalAction, default=True
     )
     parser.add_argument(
+        "--min-video-frames",
+        type=int,
+        default=1,
+        help="Exclude accepted video runs shorter than this many frames (default: 1).",
+    )
+    parser.add_argument(
         "--video-sections",
         type=int,
         default=0,
@@ -769,6 +782,7 @@ def main() -> None:
         unseen_tool_ids=args.unseen_tool_ids,
         label_fields=tuple(args.label_fields),
         include_videos=args.include_videos,
+        min_video_frames=args.min_video_frames,
         video_sections=args.video_sections,
         split_gap=args.split_gap,
         min_interval_frames=args.min_interval_frames,
