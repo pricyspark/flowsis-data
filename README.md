@@ -1419,9 +1419,9 @@ numbers; removing a video reserves its old number, and new videos receive new
 numbers. Keep this small registry with the dataset and include it in DVC updates
 and selective collaborator downloads. Do not delete/regenerate it. A custom
 manifest uses the same filename with `.csv` replaced by `.numbers.json`.
+Video commands, the reviewer window, and preview sheets display video numbers.
 Frame IDs, mask paths, and saved annotations continue to use their existing hash
-identifiers. Legacy `--video-id VIDEO_ID` selection is also supported, but cannot
-be combined with `--video`.
+identifiers.
 
 Reviewers print a short command hint when opening an image or video, rather than
 repeating the full command list at every prompt. Refer to the command tables in
@@ -1553,7 +1553,7 @@ python -u batch_propagate_videos.py --chunk-size 16 --context-frames 1 --auto-pr
 ```
 
 This lightweight helper shares the options from `annotate.py videos`, including
-`--data-dir`, `--video NUMBER` (or legacy `--video-id`), `--device`, and preview
+`--data-dir`, `--video NUMBER`, `--device`, and preview
 settings. It opens no GUI and
 never accepts masks. Frames at or before the last anchor are left unchanged.
 After that anchor, pending predictions are regenerated (including existing

@@ -411,7 +411,7 @@ def test_startup_reports_malformed_manifest_paths(tmp_path, monkeypatch, field, 
             parse(monkeypatch, "videos"), video, frames, Tracker()
         )
     message = str(error.value)
-    assert frames[1]["Frame ID"] in message
+    assert f"Frame {frames[1]['Frame Index']}" in message
     assert f"invalid {field} {value!r}" in message
     assert "shifted or corrupted columns" in message
 
@@ -959,7 +959,7 @@ def test_default_video_queue_skips_finished_video(tmp_path, monkeypatch, capsys)
     assert len(displayed) == 1
     assert backend.releases == 1
     output = capsys.readouterr().out
-    assert "Finished video videos/12/tool.mp4; moving to the next video." in output
+    assert "Finished video 1. Moving to the next video." in output
     assert "Opening videos/12/second.mp4" in output
 
 
@@ -1091,6 +1091,7 @@ def test_numeric_selection_opens_finished_video_and_stays(tmp_path, monkeypatch)
     monkeypatch.setattr("builtins.input", lambda _: "q")
     video_annotation.annotate_videos(parse(monkeypatch, "videos", "--video", "1"))
     assert len(displayed) == 1
+    assert displayed[0][2].startswith("Video 1 | ")
 
 
 @pytest.mark.parametrize("last_command,result", [("q", False), ("stay off", True)])

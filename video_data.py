@@ -76,7 +76,12 @@ def select_videos(
                 f"Unknown video number {args.video}. "
                 "Run python annotate.py list-videos."
             )
-        raise ValueError("No matching prepared video. Run prepare-videos first.")
+        if videos:
+            raise ValueError(
+                "No matching video. Run python annotate.py list-videos "
+                "and select a number with --video."
+            )
+        raise ValueError("No prepared videos. Run python annotate.py prepare-videos.")
     return selected
 
 
@@ -162,7 +167,7 @@ class VideoLog:
         version = self.accepted_versions.get(row["Frame ID"])
         if version and version[0] and not self.acceptance_matches(root, video, row):
             raise ValueError(
-                f"Accepted frame {row['Frame ID']} changed since acceptance; "
+                f"Accepted frame {row['Frame Index']} changed since acceptance; "
                 "preview and reaccept its current mask."
             )
 
@@ -264,6 +269,7 @@ def prepare_videos(args: argparse.Namespace) -> None:
             numbers = video_numbers(args.manifest, videos)
             video["Video Number"] = str(numbers[video_id])
         video["Manufacturer"] = metadata["Manufacturer"]
+        label = f"Video {video['Video Number']} ({relative})"
         old_frames = [row for row in frames if row["Video ID"] == video_id]
         previous_filepaths = {row["Filepath"] for row in old_frames}
         if args.reextract:
@@ -360,7 +366,7 @@ def prepare_videos(args: argparse.Namespace) -> None:
                 count += 1
                 if count % 100 == 0:
                     write_csv(args.frame_manifest, frames, FRAME_FIELDS)
-                    print(f"Extracted {count} frames from {relative}.")
+                    print(f"{label}: extracted {count} frames.")
         if reported_count and count != reported_count:
             raise ValueError(
                 f"Decoded {count} frames, but the MP4 declares {reported_count}; extraction is incomplete."
@@ -382,14 +388,14 @@ def prepare_videos(args: argparse.Namespace) -> None:
         video.update({"Frame Count": str(count), "Extraction Complete": "TRUE"})
         write_csv(args.frame_manifest, frames, FRAME_FIELDS)
         write_csv(args.manifest, videos, VIDEO_FIELDS)
-        print(f"Prepared {relative}: {count} independently loadable PNG frames.")
+        print(f"Prepared {label}: {count} independently loadable PNG frames.")
 
 
 def read_frame(root: Path, row: dict[str, str]) -> Image.Image:
     path = resolve_path(root, row["Filepath"])
     if file_hash(path) != row["Frame SHA256"]:
         raise ValueError(
-            f"Frame {row['Frame ID']} changed; reextract before annotating."
+            f"Frame {row['Frame Index']} changed; reextract before annotating."
         )
     with Image.open(path) as image:
         return image.convert("RGB")
@@ -527,7 +533,7 @@ def validate_video_frames(
             value = row.get(field)
             if value and Path(value).suffix.lower() != ".npz":
                 raise ValueError(
-                    f"Frame {row['Frame ID']} has invalid {field} {value!r}; "
+                    f"Frame {row['Frame Index']} has invalid {field} {value!r}; "
                     "expected a relative .npz path. Check the frame manifest "
                     "for shifted or corrupted columns."
                 )
@@ -632,5 +638,5 @@ def accepted_frame_runs(
         log.validate_acceptance(root, video, row)
         image = read_frame(root, row)
         if image.size != (int(video["Width"]), int(video["Height"])):
-            raise ValueError(f"Frame dimensions disagree for {row['Frame ID']}")
+            raise ValueError(f"Dimensions disagree for frame {row['Frame Index']}.")
     return runs

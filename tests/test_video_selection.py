@@ -38,6 +38,10 @@ def test_numeric_and_hash_selection_use_same_video(tmp_path):
         ["videos", "--data-dir", str(tmp_path), "--video-id", "b"]
     )
     assert select_videos(legacy, videos) == [(2, videos[1])]
+    legacy_number = annotate.parse_args(
+        ["videos", "--data-dir", str(tmp_path), "--video-id", "2"]
+    )
+    assert select_videos(legacy_number, videos) == [(2, videos[1])]
     args.video = 3
     with pytest.raises(ValueError, match="Unknown video number 3"):
         select_videos(args, videos)

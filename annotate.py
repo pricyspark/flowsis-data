@@ -1456,6 +1456,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             ),
         )
     args = parser.parse_args(argv)
+    if (video_id := getattr(args, "video_id", None)) and video_id.isdecimal():
+        try:
+            args.video = int(video_id)
+        except ValueError:
+            parser.error("Use --video with a valid video number.")
+        args.video_id = None
     for name in data_paths:
         if hasattr(args, name):
             setattr(args, name, args.data_dir / getattr(args, name))

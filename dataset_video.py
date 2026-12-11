@@ -41,7 +41,9 @@ def build_video_rows(
     skipped: Counter[str] = Counter()
     for video in videos:
         video_id = video["Video ID"]
-        print(f"Validating accepted frame runs for {video_id}...", flush=True)
+        number = video.get("Video Number")
+        label = f"video {number}" if number else video["Filepath"]
+        print(f"Validating accepted frame runs for {label}...", flush=True)
         runs = accepted_frame_runs(
             root, video, by_video[video_id], log, min_frames=min_frames
         )
@@ -66,7 +68,8 @@ def build_video_rows(
                     confidence = float(frame["Annotation Confidence"])
                     if not math.isfinite(confidence) or not 0 <= confidence <= 1:
                         raise ValueError(
-                            f"Invalid annotation confidence: {frame['Frame ID']}"
+                            f"Invalid annotation confidence for {label}, "
+                            f"frame {frame['Frame Index']}."
                         )
                     objects.append(
                         ObjectRecord(

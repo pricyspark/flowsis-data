@@ -1145,7 +1145,8 @@ Physical Tool IDs are retained for training split grouping.
 Rerunning preparation verifies and reuses unchanged PNGs. Missing PNGs can be
 recreated exactly from the unchanged MP4. A changed MP4 or modified PNG requires
 `python annotate.py prepare-videos --reextract`; this clears affected masks,
-anchors, and review decisions before extracting again. Use `--video-id VIDEO_ID`
+anchors, and review decisions before extracting again. Use `--video NUMBER` from
+`python annotate.py list-videos`
 to restrict preparation, annotation, verification, or export to one video.
 Interrupted extraction resumes on the next preparation run.
 

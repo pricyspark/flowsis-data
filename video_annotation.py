@@ -6,6 +6,7 @@ import argparse
 import json
 from collections import Counter
 from collections.abc import Callable
+from functools import cached_property
 from pathlib import Path
 from uuid import uuid4
 
@@ -122,6 +123,12 @@ class VideoReviewer:
         ] = {}
         self._undo: VideoCommandUndo | None = None
         self._pending_undo: VideoCommandUndo | None = None
+
+    @cached_property
+    def number(self) -> int:
+        return video_numbers(self.args.manifest, read_csv(self.args.manifest))[
+            self.video["Video ID"]
+        ]
 
     def remember(self, index: int, *paths: Path) -> None:
         if self._pending_undo is not None:
@@ -315,12 +322,9 @@ class VideoReviewer:
     def preview(self, start: int, stop: int) -> Path:
         self.check_range(start, stop)
         self.backend.release()
-        number = video_numbers(self.args.manifest, read_csv(self.args.manifest))[
-            self.video["Video ID"]
-        ]
         directory = (
             self.args.preview_dir
-            / str(number)
+            / str(self.number)
             / f"{start:06d}-{stop:06d}-{uuid4().hex[:8]}"
         )
         directory.mkdir(parents=True, exist_ok=True)
@@ -350,7 +354,8 @@ class VideoReviewer:
                 items.append(
                     (
                         thumbnail,
-                        f"Frame {index} | {float(row['Timestamp Seconds']):.3f}s | "
+                        f"Video {self.number} | Frame {index} | "
+                        f"{float(row['Timestamp Seconds']):.3f}s | "
                         f"{row.get('Review Status')} | "
                         f"{'mask' if has_pixels else 'EMPTY MASK' if path else 'NO MASK'}",
                     )
@@ -378,7 +383,7 @@ class VideoReviewer:
                 json.dumps(
                     {
                         "video_id": self.video["Video ID"],
-                        "video_number": number,
+                        "video_number": self.number,
                         "extraction_id": self.video["Extraction ID"],
                         "preview_size": self.args.preview_size,
                         "frames": records,
@@ -728,7 +733,7 @@ class VideoReviewer:
             None,
         )
         if current is None:
-            print(f"{self.video['Filepath']}: selected frames are already reviewed.")
+            print(f"Video {self.number}: selected frames are already reviewed.")
             if self.args.auto_accept:
                 return True
             current = start
@@ -766,7 +771,7 @@ class VideoReviewer:
                 if self._undo is None or advance_when_finished:
                     self.discard_undo()
                     self.backend.release()
-                    print(f"Finished video {self.video['Filepath']}; moving to the next video.")
+                    print(f"Finished video {self.number}. Moving to the next video.")
                     return True
                 if not completion_announced:
                     self.backend.release()
@@ -798,6 +803,7 @@ class VideoReviewer:
                 show_frame(
                     image,
                     mask,
+                    f"Video {self.number} | "
                     f"{self.video['Tool Name']} ({self.video['Tool ID']}) | "
                     f"frame {current} @ {row['Timestamp Seconds']}s | {status} | "
                     f"anchor {'yes' if row.get('Anchor Path') else 'no'} | region {region}",
@@ -843,12 +849,12 @@ class VideoReviewer:
                 if command in {"next", "s"} and not self.stay and self.is_finished():
                     self.discard_undo()
                     self.backend.release()
-                    print(f"Finished video {self.video['Filepath']}; moving to the next video.")
+                    print(f"Finished video {self.number}. Moving to the next video.")
                     return True
                 if command == "next-video":
                     self.discard_undo()
                     self.backend.release()
-                    print(f"Leaving {self.video['Filepath']}; saved masks are retained.")
+                    print(f"Leaving video {self.number}. Saved masks are retained.")
                     return True
                 if command == "stay":
                     if argument not in {"", "on", "off"}:
@@ -1160,7 +1166,7 @@ class VideoReviewer:
                         snapshot.close()
         if self.is_finished():
             self.backend.release()
-            print(f"Finished video {self.video['Filepath']}; moving to the next video.")
+            print(f"Finished video {self.number}. Moving to the next video.")
         self.discard_undo()
         return True
 
@@ -1205,12 +1211,10 @@ def verify_videos(args: argparse.Namespace) -> None:
     known = {video["Video ID"] for video in videos}
     if len(known) != len(videos):
         raise ValueError("Video IDs must be unique.")
-    if args.video_id and args.video_id not in known:
-        raise ValueError("Unknown Video ID.")
     if any(row["Video ID"] not in known for row in frames):
         raise ValueError("Frame manifest refers to an unknown video.")
     log = VideoLog(args.review_log)
-    for _, video in select_videos(args, videos):
+    for number, video in select_videos(args, videos):
         selected = [row for row in frames if row["Video ID"] == video["Video ID"]]
         validate_video_frames(args.manifest.parent.resolve(), video, selected)
         for row in selected:
@@ -1219,12 +1223,13 @@ def verify_videos(args: argparse.Namespace) -> None:
                 and log.decisions.get(row["Frame ID"]) != "accepted"
             ):
                 raise ValueError(
-                    f"Review log disagrees with accepted frame {row['Frame ID']}."
+                    f"Review log disagrees with video {number}, frame {row['Frame Index']}."
                 )
             if row.get("Review Status") == "accepted":
                 log.validate_acceptance(args.manifest.parent.resolve(), video, row)
         print(
-            f"Verified {video['Filepath']}: {len(selected)} frame files and their annotations."
+            f"Verified video {number} ({video['Filepath']}): "
+            f"{len(selected)} frame files and their annotations."
         )
 
 
@@ -1258,11 +1263,12 @@ def add_video_commands(
         )
         selection = parser.add_mutually_exclusive_group()
         selection.add_argument(
-            "--video", type=int, help="Permanent video number; see list-videos."
+            "--video",
+            type=int,
+            metavar="NUMBER",
+            help="Permanent video number from list-videos.",
         )
-        selection.add_argument(
-            "--video-id", help="Existing hash-based video ID (also supported)."
-        )
+        selection.add_argument("--video-id", help=argparse.SUPPRESS)
     prepare.add_argument("--video-dir", type=Path, default=Path("videos"))
     prepare.add_argument("--frame-dir", type=Path, default=Path("frames/videos"))
     prepare.add_argument(
