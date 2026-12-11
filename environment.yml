@@ -5,8 +5,10 @@ dependencies:
   - python=3.13
   - numpy
   - opencv
-  - av
-  - pillow
+  - av=19.0.2
+  - ffmpeg=9.0.2
+  - pillow=13.0.0
+  - zlib-ng=2.3.3
   - pytorch
   - torchvision
   - transformers >=5.13,<5.14

@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
+import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping
 from pathlib import PurePosixPath
@@ -49,6 +51,10 @@ def safe_path(path: str) -> str:
     ):
         raise Conflict(f"Unsafe dataset path: {path!r}")
     return path
+
+
+def is_frame_cache_path(path: str) -> bool:
+    return path == "frames/videos" or path.startswith("frames/videos/")
 
 
 def choose[T](base: T, local: T, remote: T, location: str) -> T:
@@ -229,6 +235,7 @@ def validate_references(
         )
         video_ids = set(videos) if video_data.strip() else set()
         frame_ids: set[str] = set()
+        cached_paths: set[str] = set()
         for (video_id, frame_index), row in frames.items():
             if (video_id,) not in video_ids:
                 raise Conflict(f"Frame refers to unknown Video ID {video_id}.")
@@ -242,7 +249,32 @@ def validate_references(
                 raise Conflict(f"Duplicate Frame ID: {frame_id}")
             if frame_id:
                 frame_ids.add(frame_id)
-            for field in ("Filepath", "Mask Path", "Anchor Path"):
+            filepath = row.get("Filepath", "").strip()
+            if is_frame_cache_path(filepath):
+                try:
+                    timestamp = float(row.get("Timestamp Seconds", ""))
+                except ValueError:
+                    timestamp = math.nan
+                if (
+                    safe_path(filepath) in cached_paths
+                    or not filepath.endswith(".png")
+                    or frame_index != str(int(frame_index))
+                    or filepath != row["Filepath"]
+                    or not math.isfinite(timestamp)
+                    or not re.fullmatch(r"[0-9a-f]{64}", row.get("Frame SHA256", ""))
+                    or not re.fullmatch(
+                        r"[0-9a-f]{64}", videos[(video_id,)].get("Source SHA256", "")
+                    )
+                ):
+                    raise Conflict(
+                        f"Frame {video_id}/{frame_index}: invalid cached frame metadata."
+                    )
+                cached_paths.add(filepath)
+            elif filepath and safe_path(filepath) not in files:
+                raise Conflict(
+                    f"Frame {video_id}/{frame_index}: missing Filepath {filepath}."
+                )
+            for field in ("Mask Path", "Anchor Path"):
                 path = row.get(field, "").strip()
                 if path and safe_path(path) not in files:
                     raise Conflict(

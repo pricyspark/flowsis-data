@@ -22,7 +22,7 @@ from dvc_data.hashfile.hash_info import HashInfo
 from dvc_data.hashfile.tree import Tree
 from dvc_objects.fs.local import LocalFileSystem
 
-from dataset_merge import Conflict, safe_path
+from dataset_merge import Conflict, is_frame_cache_path, safe_path
 from dvc_gdrive_sync import bounded_drive_queries, drive_authentication
 
 
@@ -120,6 +120,13 @@ class DatasetStore:
 
     def index(self, pointer: bytes) -> dict[str, str]:
         return read_index(self.get(pointer_hash(pointer)))
+
+    def shared_index(self, pointer: bytes) -> dict[str, str]:
+        return {
+            path: digest
+            for path, digest in self.index(pointer).items()
+            if not is_frame_cache_path(path)
+        }
 
     def prefetch(self, digests: set[str]) -> None:
         missing = [

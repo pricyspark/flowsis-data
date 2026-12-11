@@ -8,7 +8,7 @@ import re
 import shutil
 from typing import NotRequired, TypedDict, cast
 
-from dataset_merge import safe_path
+from dataset_merge import is_frame_cache_path, safe_path
 from dataset_storage import DatasetStore, SyncError, checksum
 
 METADATA_FILES = {
@@ -158,6 +158,12 @@ def load_state(root: Path, pointer: bytes) -> WorkspaceState:
         for digest in value["deletions"].values()
     ):
         raise SyncError("Invalid pending deletion fingerprint")
+    for key in ("materialized", "deletions"):
+        value[key] = {
+            name: record
+            for name, record in value[key].items()
+            if not is_frame_cache_path(name)
+        }
     return cast(WorkspaceState, value)
 
 
@@ -183,6 +189,8 @@ def scan(store: DatasetStore, previous: dict[str, FileRecord]) -> dict[str, File
     for filename in store.repo.dvcignore.find(store.repo.fs, str(data)):
         path = Path(filename)
         name = path.relative_to(data).as_posix()
+        if is_frame_cache_path(name):
+            continue
         path = data_path(store.root, name)
         before = signature(path)
         old = previous.get(name)
@@ -202,7 +210,8 @@ def verify_scan(store: DatasetStore, records: dict[str, FileRecord]) -> None:
     if data.exists():
         for filename in store.repo.dvcignore.find(store.repo.fs, str(data)):
             name = Path(filename).relative_to(data).as_posix()
-            actual[name] = signature(data_path(store.root, name))
+            if not is_frame_cache_path(name):
+                actual[name] = signature(data_path(store.root, name))
     if actual != {name: record["stat"] for name, record in records.items()}:
         raise SyncError(
             "Your data changed during synchronization. Pause annotation and retry; workspace files were not replaced."

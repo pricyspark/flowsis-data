@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -98,6 +100,84 @@ def resolve_path(root: Path, value: str) -> Path:
     if not resolved.is_relative_to(root.resolve()):
         raise ValueError(f"Path leaves the repository: {value}")
     return resolved
+
+
+def write_frame_png(
+    image: Image.Image, destination: Path, expected_hash: str | None = None
+) -> None:
+    temporary = destination.with_name(f".{destination.name}.{uuid4().hex}.tmp")
+    try:
+        image.save(temporary, format="PNG")
+        if expected_hash is not None and file_hash(temporary) != expected_hash:
+            raise ValueError(
+                f"Recreated frame differs from its original: {destination.name}."
+            )
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def restore_frame_cache(root: Path, sources: set[str]) -> None:
+    """Rebuild cached frames from the synchronized manifests without editing them."""
+    from dataset_merge import is_frame_cache_path
+
+    videos = read_csv(root / "video_manifest.csv")
+    frames: dict[str, list[dict[str, str]]] = defaultdict(list)
+    for row in read_csv(root / "video_frame_manifest.csv"):
+        if is_frame_cache_path(row.get("Filepath", "")):
+            frames[row["Video ID"]].append(row)
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        jobs = [
+            workers.submit(restore_video_frames, root, video, frames[video["Video ID"]])
+            for video in videos
+            if video["Filepath"] in sources and video["Video ID"] in frames
+        ]
+        for job in jobs:
+            job.result()
+
+
+def restore_video_frames(
+    root: Path, video: dict[str, str], rows: list[dict[str, str]]
+) -> None:
+    relative = video["Filepath"]
+    pending: dict[int, tuple[dict[str, str], Path]] = {}
+    for row in rows:
+        target = resolve_path(root, row["Filepath"])
+        if not target.is_file() or file_hash(target) != row["Frame SHA256"]:
+            pending[int(row["Frame Index"])] = (row, target)
+    if not pending:
+        return
+
+    import av
+
+    source = resolve_path(root, relative)
+    if file_hash(source) != video["Source SHA256"]:
+        raise ValueError(f"Source checksum differs from the manifest: {relative}.")
+    print(f"Restoring {len(pending)} cached frames from {relative}.", flush=True)
+    try:
+        with av.open(str(source)) as container:
+            for index, decoded in enumerate(container.decode(video=0)):
+                entry = pending.pop(index, None)
+                if entry is None:
+                    continue
+                row, target = entry
+                if decoded.is_corrupt or decoded.time != float(row["Timestamp Seconds"]):
+                    raise ValueError(
+                        f"Decoded timestamp or frame differs at index {index}."
+                    )
+                target.parent.mkdir(parents=True, exist_ok=True)
+                write_frame_png(
+                    decoded.to_image().convert("RGB"), target, row["Frame SHA256"]
+                )
+                if not pending:
+                    break
+    except (ValueError, av.FFmpegError) as error:
+        raise ValueError(
+            f"Could not restore frames for {relative}: {error} "
+            "Use the dataset extraction environment and retry the pull."
+        ) from error
+    if pending:
+        raise ValueError(f"Source {relative} ended before frame {min(pending)}.")
 
 
 class VideoLog:
@@ -338,16 +418,9 @@ def prepare_videos(args: argparse.Namespace) -> None:
                     if file_hash(destination) != row["Frame SHA256"]:
                         raise ValueError(f"Frame {filepath} changed; use --reextract.")
                 else:
-                    temporary = destination.with_suffix(".tmp.png")
-                    try:
-                        image.save(temporary, format="PNG")
-                        if row and file_hash(temporary) != row["Frame SHA256"]:
-                            raise ValueError(
-                                "Recreated frame differs from its original; use --reextract."
-                            )
-                        temporary.replace(destination)
-                    finally:
-                        temporary.unlink(missing_ok=True)
+                    write_frame_png(
+                        image, destination, row["Frame SHA256"] if row else None
+                    )
                 if row is None:
                     row = dict.fromkeys(FRAME_FIELDS, "")
                     row.update(

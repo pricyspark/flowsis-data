@@ -21,6 +21,8 @@ from dataset_merge import (
     MISSING,
     Missing,
     choose,
+    csv_rows,
+    is_frame_cache_path,
     merge_content,
     validate_references,
 )
@@ -201,8 +203,8 @@ def local_snapshot(
     adopting_revision = "git_revision" not in state
     if adopting_revision:
         state["git_revision"] = git(root, "rev-parse", "HEAD")
-    base = store.index(state["pointer"].encode())
-    current = store.index(pointer)
+    base = store.shared_index(state["pointer"].encode())
+    current = store.shared_index(pointer)
     observed = scan(store, state["materialized"])
     missing = state["materialized"].keys() - observed.keys() - state["deletions"].keys()
     if missing:
@@ -249,7 +251,7 @@ def local_snapshot(
                 == 0
             ):
                 public_revision = remote_revision
-            merge_base = store.index(
+            merge_base = store.shared_index(
                 git(root, "show", f"{public_revision}:data.dvc").encode() + b"\n"
             )
     local = cached_results(
@@ -298,6 +300,24 @@ def upload_snapshots(work: Path, incoming: str, store: DatasetStore) -> None:
     try:
         for content in snapshots:
             files = store.index(content)
+            shared = {
+                path: digest
+                for path, digest in files.items()
+                if not is_frame_cache_path(path)
+            }
+            if len(shared) != len(files):
+                # Keep historical directory indexes and shared objects accessible
+                # without republishing their derived PNG blobs.
+                filtered = store.pointer(shared)
+                pointer.write_bytes(filtered)
+                dvc(work, "push", "data.dvc")
+                digest = pointer_hash(content)
+                if store.remote_missing({digest}):
+                    store.remote.add(
+                        store.local.oid_to_path(digest), store.local.fs, digest
+                    )
+                store.verify_remote(shared, content)
+                continue
             store.require_available(files, content)
             pointer.write_bytes(content)
             dvc(work, "push", "data.dvc")
@@ -338,6 +358,10 @@ def recover(root: Path) -> None:
             git(root, "merge", "--ff-only", plan["git_after"])
         (root / "data.dvc").write_text(plan["pointer"])
     finish_apply(root, plan)
+    if plan.get("restore_frame_cache"):
+        from video_data import restore_frame_cache
+
+        restore_frame_cache(root / "data", set(plan["materialized"]))
 
 
 def sync(
@@ -392,10 +416,10 @@ def sync(
             incoming_pointer = (
                 git(root, "show", f"{incoming}:data.dvc").encode() + b"\n"
             )
-            base = store.index(
+            base = store.shared_index(
                 git(root, "show", f"{ancestors[0]}:data.dvc").encode() + b"\n"
             )
-            theirs = store.index(incoming_pointer)
+            theirs = store.shared_index(incoming_pointer)
             remote_revision = state.get("remote_revision")
             if (
                 remote_revision
@@ -418,7 +442,7 @@ def sync(
                 ).returncode
                 == 0
             ):
-                base = store.index(
+                base = store.shared_index(
                     git(root, "show", f"{remote_revision}:data.dvc").encode() + b"\n"
                 )
             if publish:
@@ -428,16 +452,49 @@ def sync(
             combined = cached_results(
                 store, merge_dataset(base, local, theirs, store.cache, store)
             )
-            for target in targets or []:
-                prefix = normalize_target(target)
+            requested = [(target, normalize_target(target)) for target in targets or []]
+            has_frame_manifests = (
+                {"video_manifest.csv", "video_frame_manifest.csv"} <= combined.keys()
+            )
+            frame_sources: dict[str, str] = {}
+            if has_frame_manifests and any(
+                prefix
+                and (within("frames/videos", prefix) or is_frame_cache_path(prefix))
+                for _, prefix in requested
+            ):
+                _, videos = csv_rows(
+                    store.get(combined["video_manifest.csv"]).read_bytes(),
+                    CSV_KEYS["video_manifest.csv"],
+                    "video_manifest.csv",
+                )
+                _, frames = csv_rows(
+                    store.get(combined["video_frame_manifest.csv"]).read_bytes(),
+                    CSV_KEYS["video_frame_manifest.csv"],
+                    "video_frame_manifest.csv",
+                )
+                frame_sources = {
+                    row["Filepath"]: videos[(video_id,)]["Filepath"]
+                    for (video_id, _), row in frames.items()
+                    if is_frame_cache_path(row.get("Filepath", ""))
+                }
+            next_state = deepcopy(state)
+            for target, prefix in requested:
+                sources = {
+                    source
+                    for frame, source in frame_sources.items()
+                    if prefix and within(frame, prefix)
+                }
+                next_state["selections"].extend(
+                    {"path": source, "include": True} for source in sorted(sources)
+                )
                 if (
                     prefix
                     and not any(within(name, prefix) for name in combined)
+                    and not sources
                     and not data_path(root, prefix).is_dir()
                 ):
                     raise SyncError(f"Requested dataset path is not tracked: {target}")
             pointer = store.pointer(combined, incoming_pointer)
-            next_state = deepcopy(state)
             next_state["pointer"] = pointer.decode()
             if publish:
                 next_state["deletions"] = {}
@@ -527,6 +584,7 @@ def sync(
                         "git_after": after,
                         "pointer": pointer.decode(),
                         "original_pointer": original_pointer.decode(),
+                        "restore_frame_cache": has_frame_manifests,
                     }
                 )
                 write_json(root / ".data-sync/apply.pending", plan)

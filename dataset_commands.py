@@ -26,7 +26,7 @@ def status(root: Path) -> None:
     sync_data.check_pending(root)
     with open_store(root) as store:
         state, observed, local = sync_data.local_snapshot(store, validate=False)
-        tracked = store.index((root / "data.dvc").read_bytes())
+        tracked = store.shared_index((root / "data.dvc").read_bytes())
         skeleton(root, local)
         print(
             json.dumps(
@@ -56,7 +56,7 @@ def remove_or_evict(root: Path, targets: list[str], *, evict: bool) -> None:
     with open_store(root) as store:
         # Explicit commands also resolve files already removed manually.
         state = load_state(root, (root / "data.dvc").read_bytes())
-        tracked = store.index(state["pointer"].encode())
+        tracked = store.shared_index(state["pointer"].encode())
         observed = scan(store, state["materialized"])
         names = {
             name
@@ -140,7 +140,7 @@ def restore_removed(root: Path, targets: list[str]) -> None:
                 "Other downloaded files disappeared; resolve those before restoring removals."
             )
         files = {
-            **store.index(state["pointer"].encode()),
+            **store.shared_index(state["pointer"].encode()),
             **{name: record["md5"] for name, record in observed.items()},
         }
         for name in names:

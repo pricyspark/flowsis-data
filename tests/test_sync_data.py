@@ -61,6 +61,85 @@ def publish(root, name, content):
     git(root, "push")
 
 
+def test_video_frame_cache_migrates_legacy_snapshot_and_restores_on_pull(repositories):
+    from hashlib import md5
+
+    import av
+    from PIL import Image
+
+    from video_data import file_hash
+
+    root, other, remote = repositories
+    data = other / "data"
+    source = "videos/12/tool.mp4"
+    frame = "frames/videos/v/000000.png"
+    mask = "masks/videos/v/000000.npz"
+    for path in (source, frame, mask):
+        (data / path).parent.mkdir(parents=True, exist_ok=True)
+    with av.open(str(data / source), "w") as container:
+        stream = container.add_stream("mpeg4", rate=10)
+        stream.width, stream.height, stream.pix_fmt = 32, 24, "yuv420p"
+        image = Image.new("RGB", (32, 24), (31, 72, 145))
+        for packet in stream.encode(av.VideoFrame.from_image(image)):
+            container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    with av.open(str(data / source)) as container:
+        decoded = next(container.decode(video=0))
+        decoded.to_image().convert("RGB").save(data / frame)
+        timestamp = decoded.time
+    png = (data / frame).read_bytes()
+    (data / mask).write_bytes(b"saved mask")
+    (data / "video_manifest.csv").write_text(
+        f"Video ID,Filepath,Source SHA256\nv,{source},{file_hash(data / source)}\n"
+    )
+    (data / "video_frame_manifest.csv").write_text(
+        "Video ID,Frame Index,Timestamp Seconds,Filepath,Frame SHA256,Mask Path\n"
+        f"v,0,{timestamp},{frame},{file_hash(data / frame)},{mask}\n"
+    )
+    publish(other, "legacy.txt", "legacy snapshot with tracked frames")
+    legacy = git(remote, "rev-parse", "main")
+    shared_png = sync_data.cache_file(remote.parent / "storage", md5(png).hexdigest())
+    assert shared_png.is_file()
+    # The new sync works even if an earlier cleanup removed the legacy PNG.
+    shared_png.unlink()
+
+    sync_data.sync(root, None, publish=False, preset="metadata")
+    assert not (root / "data" / source).exists()
+    assert not (root / "data" / frame).exists()
+    assert git(remote, "rev-parse", "main") == legacy
+
+    sync_data.sync(root, None, publish=False, targets=[f"data/{frame}"])
+    cached = root / "data" / frame
+    assert cached.read_bytes() == png
+    assert not (root / "data" / mask).exists()
+    sync_data.sync(root, None, publish=False, preset="videos")
+    (root / "data/local.txt").write_text("local annotation notes")
+    dvc(root, "add", "data")
+    unpublished = sync_data.pointer_hash((root / "data.dvc").read_bytes())
+    unpublished_index = sync_data.cache_file(remote.parent / "storage", unpublished)
+    assert not unpublished_index.exists()
+    git(root, "add", "data.dvc")
+    git(root, "commit", "-m", "Local snapshot from the old workflow")
+    original_stat = cached.stat()
+    sync_data.sync(root, "Make extracted frames local")
+    assert (root / "data" / mask).read_bytes() == b"saved mask"
+    assert cached.stat().st_mtime_ns == original_stat.st_mtime_ns
+    files = sync_data.index(root / "data.dvc", root / ".dvc/cache")
+    assert source in files and mask in files and "local.txt" in files
+    assert frame not in files
+    assert unpublished_index.is_file()
+    assert not shared_png.exists()
+
+    cached.write_bytes(b"stale local cache")
+    sync_data.sync(root, None, publish=False)
+    assert cached.read_bytes() == png
+
+    cached.unlink()
+    sync_data.sync(root, None, publish=False)
+    assert cached.read_bytes() == png
+
+
 def test_sync_combines_divergent_commits_and_uncommitted_files(repositories):
     root, other, remote = repositories
     (root / "data/local.txt").write_text("local")

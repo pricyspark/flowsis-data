@@ -160,9 +160,24 @@ Download selections persist locally. Rules are additive and the latest matching
 rule wins, so a targeted pull can restore a previously evicted subfolder. Metadata
 is always selected. Already downloaded files continue to receive incoming updates;
 unrelated incoming media stays remote. `images` excludes raw originals, and `videos`
-excludes raw originals and preview renders. Explicit paths select exactly those
-paths; include the corresponding mask path if you need it too. Any new local file
-is discovered even if it is outside the download selections.
+excludes raw originals and preview renders. Include the corresponding mask path
+when selecting a video explicitly if you need its masks. New shared files are
+discovered even when they are outside the download selections.
+
+Extracted PNGs under `data/frames/videos/` are a local cache. The shared dataset
+keeps the source MP4s, frame manifests, masks, and anchors. Pulling a prepared video,
+including through `--preset videos`, restores its PNGs at their manifest paths.
+A pull targeting a frame path selects the corresponding source video. Sync
+reuses PNGs with matching checksums and regenerates missing or stale PNGs using the
+recorded timestamps and SHA-256 hashes. Use the environment in `environment.yml`
+for extraction. If restoration fails after a pull, rerun the pull after fixing
+the extraction environment. You can delete local cached PNGs directly to reclaim
+disk space.
+
+The next publishing sync drops legacy PNG entries from the new DVC snapshot.
+Existing frame files stay available locally, and previously uploaded PNG objects
+remain on the remote until separately garbage-collected. Older DVC snapshots
+that reference those objects require them for a direct DVC checkout.
 
 Missing files are never inferred to be dataset deletions. Use the explicit commands:
 
