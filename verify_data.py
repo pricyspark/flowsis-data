@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 from typing import TypeGuard
 
 from annotations import (
+    is_background_image,
     numeric_sort_key,
     is_multi_tool_image,
     tool_id_summary,
@@ -302,7 +303,13 @@ def validate_manifest(
             ))
     for row in rows:
         instances = sorted(by_image[row["Image ID"]], key=lambda obj: obj["Instance ID"])
-        if not instances:
+        background = is_background_image(row["Filepath"])
+        if background and instances:
+            issues.append(issue(
+                "error", "background_instances", row["Filepath"],
+                "Background images must have zero declared instances.",
+            ))
+        elif not background and not instances:
             issues.append(issue("error", "missing_instances", row["Filepath"], "Image has no instance metadata."))
         tools = [obj["Tool ID"].strip() for obj in instances]
         if len(tools) != len(set(tools)):
@@ -322,11 +329,17 @@ def validate_manifest(
 
     for line_number, row in enumerate(rows, start=2):
         location = f"CSV row {line_number}"
-        for column in REQUIRED_COLUMNS - {"Sample ID", "Angle"}:
+        filepath = row["Filepath"].strip()
+        background = is_background_image(filepath)
+        required = (
+            {"Image ID", "Filepath", "Sample ID"}
+            if background
+            else REQUIRED_COLUMNS - {"Sample ID", "Angle"}
+        )
+        for column in required:
             if not row[column].strip():
                 issues.append(issue("error", "blank_field", location, f"{column} is blank."))
 
-        filepath = row["Filepath"].strip()
         filepaths[filepath] += 1
         image_path = resolved_manifest_image(filepath)
         if image_path is None:
@@ -361,7 +374,13 @@ def validate_manifest(
         sample_id = row["Sample ID"].strip()
         angle = row["Angle"].strip()
         multi_tool = len({obj["Tool ID"] for obj in by_image[row["Image ID"]]}) > 1
-        if (angle and not sample_id) or (sample_id and not angle and not multi_tool):
+        if background and angle:
+            issues.append(issue(
+                "error", "background_angle", filepath, "Background Angle must be blank."
+            ))
+        elif not background and (
+            (angle and not sample_id) or (sample_id and not angle and not multi_tool)
+        ):
             issues.append(
                 issue(
                     "error" if angle and not sample_id else "warning",
@@ -374,7 +393,7 @@ def validate_manifest(
             )
         if sample_id:
             samples[sample_id].append(row)
-        else:
+        elif not background:
             issues.append(
                 issue(
                     "warning",
@@ -403,6 +422,13 @@ def validate_manifest(
 
     for sample_id, sample_rows in samples.items():
         location = f"Sample {sample_id}"
+        if any(is_background_image(row["Filepath"]) for row in sample_rows):
+            if len(sample_rows) != 1:
+                issues.append(issue(
+                    "error", "shared_background_sample", location,
+                    "Each background image must have its own Sample ID.",
+                ))
+            continue
         multi_tool = all(
             len({obj["Tool ID"] for obj in by_image[row["Image ID"]]}) > 1
             for row in sample_rows
@@ -1111,6 +1137,8 @@ def main() -> int:
     )
     local_samples: dict[str, list[dict[str, str]]] = {}
     for sample_id, sample_rows in samples.items():
+        if any(is_background_image(row["Filepath"]) for row in sample_rows):
+            continue
         paths = [resolved_manifest_image(row["Filepath"]) for row in sample_rows]
         if all(path is not None and path.is_file() for path in paths):
             local_samples[sample_id] = sample_rows

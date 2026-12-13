@@ -351,6 +351,11 @@ The converter preserves subdirectories, so
 `data/raw-images/multi/setup-001/IMG_1001.HEIC` becomes
 `data/images/multi/setup-001/IMG_1001.jpg`.
 
+Put table-only captures directly in `data/raw-images/background/`. Conversion
+preserves the folder under `data/images/`. Manifest preparation gives each
+background image its own Sample ID, leaves Angle and Tool IDs blank, and
+creates zero object records.
+
 Pull incoming code and dataset changes before making local edits:
 
 ```shell
@@ -499,6 +504,13 @@ add explicit tool metadata, then run `annotate.py images` without `--single-tool
 for mask-to-tool assignment. Metadata-only instance rows are excluded from mask
 training. An accepted empty image retains its tool metadata without a positive
 mask annotation.
+
+For table-only captures, run `python annotate.py images --background` after
+preparing the manifests. The reviewer shows each photo without running SAM3.
+Press `e` to confirm that the table contains no tools, `r` to reject, or `s` to
+skip. Acceptance saves an empty bundle under `data/masks/images/background/`
+and a decision in `data/image_review.jsonl`. The standard dataset build includes
+these reviewed negatives.
 
 For single-tool folders, raw images are considered in consecutive filename slots of eight, including newly added raw images that do not have a converted JPG yet. A complete slot receives a unique sample ID and angles from 0 to 315 degrees. If conversion or cropping fails, the raw file continues to occupy its original slot. The other images in that slot are left ungrouped for review, but the failure does not shift the angles or prevent later complete eight-image slots from being assigned automatically.
 

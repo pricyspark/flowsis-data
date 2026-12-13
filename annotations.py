@@ -12,6 +12,12 @@ from pathlib import Path
 
 IMAGE_ID_FIELD = "Image ID"
 CAPTURE_SESSION_FIELD = "Capture Session ID"
+BACKGROUND_FOLDER = "background"
+
+
+def is_background_image(filepath: str) -> bool:
+    parts = Path(filepath).parts
+    return len(parts) >= 3 and parts[:2] == ("images", BACKGROUND_FOLDER)
 
 
 def image_mask_path(mask_dir: Path, filepath: str) -> Path:
@@ -318,7 +324,11 @@ def write_image_manifests(
         image_by_id.values(),
         key=lambda row: (
             not row.get("Sample ID", "").strip()
-            or (not is_multi_tool_image(row) and not row.get("Angle", "").strip()),
+            or (
+                not row.get("Angle", "").strip()
+                and not is_multi_tool_image(row)
+                and not is_background_image(row["Filepath"])
+            ),
             tuple(numeric_sort_key(tool_id) for tool_id in row["Tool IDs"].split(";")),
         ),
     )

@@ -13,6 +13,8 @@ from pathlib import PurePosixPath
 from enum import Enum
 from typing import cast
 
+from annotations import is_background_image
+
 CSV_KEYS = {
     "image_manifest.csv": ("Image ID",),
     "image_object_manifest.csv": ("Image ID", "Instance ID"),
@@ -322,6 +324,10 @@ def validate_references(
         by_image[image_id].append(row)
     for (image_id,), row in images.items():
         instances = by_image[image_id]
+        if is_background_image(row["Filepath"]):
+            if instances or row["Tool IDs"].strip():
+                raise Conflict(f"Background image {image_id} has declared tools.")
+            continue
         tools = {obj["Tool ID"] for obj in instances}
         declared = set(filter(None, row.get("Tool IDs", "").split(";")))
         if not instances or tools != declared or len(tools) != len(instances):

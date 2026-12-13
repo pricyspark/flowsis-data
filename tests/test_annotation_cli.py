@@ -69,6 +69,86 @@ def test_reopen_validates_all_targets_before_writing(tmp_path, monkeypatch, targ
     assert log.path.read_bytes() == before
 
 
+def test_background_intake_review_and_export(tmp_path, monkeypatch):
+    import prepare_manifests
+    import verify_data
+    from build_dataset import build_rows
+    from dataset_merge import validate_references
+
+    images = tmp_path / "images"
+    raw = tmp_path / "raw-images"
+    for directory in (images, raw):
+        (directory / "background").mkdir(parents=True)
+        for name in ("a", "b", "c"):
+            Image.new("RGB", (12, 10)).save(directory / "background" / f"{name}.jpg")
+    manifest = tmp_path / "image_manifest.csv"
+    objects = tmp_path / "image_object_manifest.csv"
+    write_csv(
+        manifest,
+        [],
+        [
+            "Image ID", "Filepath", "Sample ID", "Angle", "Capture Session ID",
+            *prepare_manifests.METADATA_COLUMNS,
+        ],
+    )
+    write_csv(objects, [], IMAGE_OBJECT_FIELDS)
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("Unexpected prompt"))
+    prepare_manifests.main(images, raw, manifest)
+    rows = read_csv(manifest)
+    assert len(rows) == 3
+    assert len({row["Sample ID"] for row in rows if row["Sample ID"]}) == 3
+    assert all(not row["Tool IDs"] and not row["Angle"] for row in rows)
+    prepare_manifests.main(images, raw, manifest)
+    assert read_csv(manifest) == rows
+    assert read_csv(objects) == []
+    files = {
+        path.relative_to(tmp_path).as_posix(): path.read_bytes()
+        for path in [manifest, objects, *(images / "background").glob("*.jpg")]
+    }
+    validate_references(files, files.__getitem__)
+
+    monkeypatch.setattr(verify_data, "ROOT", tmp_path)
+    monkeypatch.setattr(verify_data, "IMAGES_DIR", images)
+    issues, _ = verify_data.validate_manifest(read_csv(manifest), [])
+    assert issues == []
+    shared_sample = read_csv(manifest)
+    shared_sample[1]["Sample ID"] = shared_sample[0]["Sample ID"]
+    issues, _ = verify_data.validate_manifest(shared_sample, [])
+    assert {issue["code"] for issue in issues} == {"shared_background_sample"}
+
+    monkeypatch.setattr(annotate, "show_candidates", lambda *args: None)
+    monkeypatch.setattr(
+        annotate, "Sam3ImageBackend", lambda *args, **kwargs: pytest.fail("Loaded SAM3")
+    )
+    args = annotate.parse_args(["images", "--data-dir", str(tmp_path)])
+    annotate.annotate_images(args)
+    assert not (tmp_path / "image_review.jsonl").exists()
+
+    args = annotate.parse_args(["images", "--background", "--data-dir", str(tmp_path)])
+    commands = iter(["e", "r", "s"])
+    monkeypatch.setattr("builtins.input", lambda _: next(commands))
+    annotate.annotate_images(args)
+    assert load_mask_bundle(tmp_path / "masks/images/background/a.npz").masks.shape == (
+        0, 10, 12
+    )
+    review = annotate.ReviewLog(args.review_log)
+    assert [review.decisions[row["Image ID"]]["decision"] for row in rows] == [
+        "accepted",
+        "rejected",
+        "skipped",
+    ]
+    commands = iter(["e"])
+    annotate.annotate_images(args)
+    annotate.annotate_images(args)
+    exported, _, skipped = build_rows(tmp_path, split_by="sample", include_videos=False)
+    assert len(exported) == 2
+    assert skipped == {"not_accepted": 1}
+    assert all(
+        row["base_eligible"] and row["objects"] == row["tool_ids"] == []
+        for row in exported
+    )
+
+
 @pytest.mark.parametrize("empty", [False, True])
 @pytest.mark.parametrize("data_dir", [".", "data"])
 @pytest.mark.parametrize("selection", [[], ["--tool-id", "7", "--sample-id", "12"]])

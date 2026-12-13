@@ -21,6 +21,7 @@ from annotations import (
     canonical_tool_label,
     extend_image_manifest,
     image_mask_path,
+    is_background_image,
     load_taxonomy_aliases,
     normalize_tool_name,
     read_csv,
@@ -779,6 +780,38 @@ def review_fingerprint(
     return digest.hexdigest()
 
 
+def review_background_images(
+    queue: Sequence[Mapping[str, str]], root: Path, mask_dir: Path, review: ReviewLog
+) -> None:
+    import matplotlib.pyplot as plt
+
+    decisions = {"e": "accepted", "r": "rejected", "s": "skipped"}
+    for row in queue:
+        filepath = row["Filepath"]
+        with Image.open(root / filepath) as source:
+            image = source.convert("RGB")
+        try:
+            show_candidates(image, [], filepath)
+            while True:
+                command = input("e=accept empty, r=reject, s=skip, q=quit > ").strip()
+                if command == "q":
+                    return
+                if command in decisions:
+                    break
+                print("Choose e, r, s, or q.")
+        except EOFError:
+            return
+        finally:
+            plt.close("all")
+        if command == "e":
+            save_mask_bundle(
+                image_mask_path(mask_dir, filepath),
+                np.zeros((0, image.height, image.width), dtype=np.bool_),
+                [],
+            )
+        review.append(row[IMAGE_ID_FIELD], decisions[command])
+
+
 def annotate_images(args: argparse.Namespace) -> None:
     manifest = extend_image_manifest(args.manifest)
     rows = read_csv(manifest)
@@ -797,6 +830,8 @@ def annotate_images(args: argparse.Namespace) -> None:
     sample_ids = set(args.sample_id)
     targets = []
     for row in rows:
+        if is_background_image(row["Filepath"]) != args.background:
+            continue
         instances = sources.get(row[IMAGE_ID_FIELD], [])
         if args.multi_tool and len(instances) <= 1:
             continue
@@ -809,9 +844,13 @@ def annotate_images(args: argparse.Namespace) -> None:
         targets.append(row)
     review = ReviewLog(args.review_log)
     for row in targets:
+        instances = sources.get(row[IMAGE_ID_FIELD], [])
+        if args.background:
+            if instances:
+                raise ValueError(f"Background image has declared tools: {row['Filepath']}")
+            continue
         if review.completed(row[IMAGE_ID_FIELD]):
             continue
-        instances = sources.get(row[IMAGE_ID_FIELD], [])
         if not instances:
             raise ValueError(
                 f"{row['Filepath']} has no declared instances. Run prepare_manifests.py or annotate.py declare."
@@ -847,10 +886,17 @@ def annotate_images(args: argparse.Namespace) -> None:
         != args.skipped_first
     )
     if not queue:
-        kind = (
-            "multi-tool " if args.multi_tool else "single-tool " if args.single_tool else ""
-        )
+        kind = ""
+        if args.background:
+            kind = "background "
+        elif args.multi_tool:
+            kind = "multi-tool "
+        elif args.single_tool:
+            kind = "single-tool "
         print(f"No unfinished {kind}images available for review.")
+        return
+    if args.background:
+        review_background_images(queue, root, args.mask_dir, review)
         return
     device = torch.device(
         args.device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -1219,6 +1265,8 @@ def declare_instances(args: argparse.Namespace) -> None:
             targets.append(by_path[filepath])
     additions = []
     for image in targets:
+        if is_background_image(image["Filepath"]):
+            raise ValueError(f"Cannot declare tools in a background image: {image['Filepath']}")
         key = image[IMAGE_ID_FIELD]
         existing = [row for row in objects if row[IMAGE_ID_FIELD] == key]
         if review.completed(key) or any(
@@ -1375,6 +1423,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     tool_filter = images.add_mutually_exclusive_group()
     tool_filter.add_argument(
+        "--background",
+        action="store_true",
+        help="Visually review table-only images without running SAM3.",
+    )
+    tool_filter.add_argument(
         "--single-tool",
         action="store_true",
         help="Review only images with one declared tool; skip multi-tool images.",
@@ -1456,6 +1509,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             ),
         )
     args = parser.parse_args(argv)
+    if args.command == "images" and args.background:
+        if args.auto_accept or args.tool_id:
+            parser.error("--background cannot be used with --auto-accept or --tool-id.")
     if (video_id := getattr(args, "video_id", None)) and video_id.isdecimal():
         try:
             args.video = int(video_id)

@@ -8,6 +8,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from annotations import (
+    BACKGROUND_FOLDER,
     IMAGE_OBJECT_FIELDS,
     assign_capture_sessions,
     read_csv,
@@ -405,11 +406,20 @@ def main(
         objects_by_image.setdefault(obj["Image ID"], []).append(obj)
     multi_dir = images_dir / "multi"
     multi_relative = multi_dir.relative_to(manifest_path.parent)
+    background_dir = images_dir / BACKGROUND_FOLDER
+    background_relative = background_dir.relative_to(manifest_path.parent)
+    background_rows = [
+        row for row in rows if Path(row["Filepath"]).is_relative_to(background_relative)
+    ]
+    for row in background_rows:
+        if objects_by_image.get(row["Image ID"]):
+            raise ValueError(f"Background image has declared tools: {row['Filepath']}")
     missing_instances = [
         row["Filepath"]
         for row in rows
         if not objects_by_image.get(row["Image ID"])
         and not Path(row["Filepath"]).is_relative_to(multi_relative)
+        and not Path(row["Filepath"]).is_relative_to(background_relative)
     ]
     if missing_instances:
         raise ValueError(f"Images have no instance metadata: {missing_instances}")
@@ -447,36 +457,11 @@ def main(
                 row[column] = normalized
                 normalized_labels += 1
 
-    metadata_updates = 0
-    for row in rows:
-        if all(row[column].strip() for column in METADATA_COLUMNS):
-            continue
-
-        image = manifest_path.parent / row["Filepath"]
-        try:
-            source = find_original(image, images_dir, raw_images_dir)
-        except ValueError:
-            source = None
-        if source is None:
-            print(f"Warning: no original image found for {row['Filepath']}.")
-            continue
-
-        try:
-            metadata = extract_metadata(source)
-        except (OSError, UnidentifiedImageError, TypeError, ValueError) as error:
-            print(f"Warning: could not read metadata from {source}: {error}")
-            continue
-
-        for column, value in metadata.items():
-            if not row[column].strip() and value:
-                row[column] = value
-                metadata_updates += 1
-
     tool_dirs = sorted(
         (
             path
             for path in images_dir.iterdir()
-            if path.is_dir() and path.name != "multi"
+            if path.is_dir() and path.name not in {"multi", BACKGROUND_FOLDER}
         ),
         key=lambda path: sort_key(path.name),
     )
@@ -590,20 +575,6 @@ def main(
                 }
             )
 
-            source = find_original(image, images_dir, raw_images_dir)
-            if source is None:
-                print(f"Warning: no original image found for {image.name}.")
-            else:
-                try:
-                    row.update(extract_metadata(source))
-                except (
-                    OSError,
-                    UnidentifiedImageError,
-                    TypeError,
-                    ValueError,
-                ) as error:
-                    print(f"Warning: could not read metadata from {source}: {error}")
-
             obj = dict.fromkeys(IMAGE_OBJECT_FIELDS, "")
             obj.update(
                 {
@@ -644,7 +615,43 @@ def main(
                 "left blank; later complete batches are unaffected."
             )
 
+    for image in find_images(background_dir):
+        filepath = image.relative_to(manifest_path.parent).as_posix()
+        if filepath in by_filepath:
+            continue
+        row = dict.fromkeys(fieldnames, "")
+        row.update({"Image ID": stable_media_id("image", filepath), "Filepath": filepath})
+        rows.append(row)
+        background_rows.append(row)
+        added_rows += 1
+    for row in background_rows:
+        if not row["Sample ID"].strip():
+            row["Sample ID"] = str(next_sample_id)
+            next_sample_id += 1
+
     assign_multi_tool_samples(rows, objects_by_image, multi_relative, undeclared_multi)
+
+    metadata_updates = 0
+    for row in rows:
+        if all(row[column].strip() for column in METADATA_COLUMNS):
+            continue
+        image = manifest_path.parent / row["Filepath"]
+        try:
+            source = find_original(image, images_dir, raw_images_dir)
+        except ValueError:
+            source = None
+        if source is None:
+            print(f"Warning: no original image found for {row['Filepath']}.")
+            continue
+        try:
+            metadata = extract_metadata(source)
+        except (OSError, UnidentifiedImageError, TypeError, ValueError) as error:
+            print(f"Warning: could not read metadata from {source}: {error}")
+            continue
+        for column, value in metadata.items():
+            if not row[column].strip() and value:
+                row[column] = value
+                metadata_updates += 1
 
     for row, session in zip(rows, assign_capture_sessions(rows), strict=True):
         if not row["Capture Session ID"]:
