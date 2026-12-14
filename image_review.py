@@ -12,6 +12,7 @@ from PIL import Image
 
 from annotations import (
     canonical_tool_label,
+    normalize_label,
     stable_media_id,
     validate_instance_metadata,
 )
@@ -549,8 +550,8 @@ def review_image_instances(
                     "Image ID": key,
                     "Instance ID": identity,
                     "Tool ID": tool_id,
-                    "Tool Class": tool_class,
-                    "Tool Name": name,
+                    "Tool Class": normalize_label(tool_class),
+                    "Tool Name": normalize_label(name),
                     "Confidence": confidence,
                 }
                 validate_instance_metadata([*state.instances, row])

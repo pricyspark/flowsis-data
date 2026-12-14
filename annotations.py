@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import tempfile
+import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -110,6 +111,14 @@ def load_taxonomy_aliases(path: str | Path | None) -> dict[str, str]:
         return {}
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     return {str(key).casefold(): str(value) for key, value in raw.items()}
+
+
+def normalize_label(value: str) -> str:
+    separated = "".join(
+        " " if unicodedata.category(character).startswith("P") else character
+        for character in value
+    )
+    return "_".join(separated.lower().split())
 
 
 def normalize_tool_name(value: str, aliases: Mapping[str, str]) -> str:

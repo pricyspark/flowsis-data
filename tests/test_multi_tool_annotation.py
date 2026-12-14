@@ -112,7 +112,7 @@ def test_reprompt_preserves_assignments_and_resolves_extra_tool(monkeypatch, tmp
             "v b occluded",
             "x 1",
             "p forceps",
-            'n c 14 "forceps" "fine forceps" 0.9',
+            'n c 14 "Forceps" "Fine Forceps" 0.9',
             "g c 3",
             "order 12 14",
             "a",
@@ -124,6 +124,7 @@ def test_reprompt_preserves_assignments_and_resolves_extra_tool(monkeypatch, tmp
     assert not result.selected[1].mask.any()
     assert records[-1]["assignments"]["a"][0]["index"] == 0
     assert result.instances[2]["Tool Class"] == "forceps"
+    assert result.instances[2]["Tool Name"] == "fine_forceps"
 
 
 def test_conflicting_assignments_and_unresolved_candidates_block_acceptance(

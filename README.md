@@ -491,8 +491,10 @@ numbers; the next verification run updates the active saved reviews to the new n
 existing tool details from object rows. Annotation fields stay blank until review;
 new tools prompt for an optional Manufacturer (press Enter to leave it blank).
 Manufacturer is preserved as metadata and excluded from model prompts and class labels.
-Keep design names in Tool Name, with lowercase words separated by underscores;
-store brands separately (for example, name `leksell`, manufacturer `jarit`).
+Use lowercase words separated by single underscores in both Tool Class and Tool
+Name, such as class `needle_holder` and name `tungsten_carbide_jaws`.
+Tool Class describes the general category and Tool Name gives the design or subtype.
+Store brands in Manufacturer, for example name `leksell` and manufacturer `jarit`.
 identification `Confidence` is separate from `Annotation Confidence`. Existing
 masks and review fields are preserved when adding images. Snapshot both manifests with DVC
 together.

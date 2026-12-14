@@ -14,6 +14,7 @@ from typing import TypeGuard
 
 from annotations import (
     is_background_image,
+    normalize_label,
     numeric_sort_key,
     is_multi_tool_image,
     tool_id_summary,
@@ -130,10 +131,6 @@ def issue(severity: str, code: str, location: str, message: str) -> dict[str, st
         "location": location,
         "message": message,
     }
-
-
-def normalized_label(value: str) -> str:
-    return " ".join(value.casefold().split())
 
 
 def load_manifest(path: Path) -> tuple[list[str], list[dict[str, str]]]:
@@ -517,9 +514,9 @@ def validate_manifest(
     label_spellings: dict[tuple[str, str], set[tuple[str, str]]] = defaultdict(set)
     for row in objects:
         tool_id = row["Tool ID"].strip()
-        labels = row["Tool Class"].strip(), row["Tool Name"].strip()
+        labels = row["Tool Class"], row["Tool Name"]
         tool_values[tool_id].add(labels)
-        label_spellings[tuple(map(normalized_label, labels))].add(labels)
+        label_spellings[tuple(map(normalize_label, labels))].add(labels)
     for tool_id, values in tool_values.items():
         if tool_id and len(values) > 1:
             shown = "; ".join(f"{tool_class} / {tool_name}" for tool_class, tool_name in sorted(values))
@@ -531,15 +528,16 @@ def validate_manifest(
                     f"The same tool ID uses multiple labels: {shown}.",
                 )
             )
-    for spellings in label_spellings.values():
-        if len(spellings) > 1:
+    for (tool_class, tool_name), spellings in label_spellings.items():
+        if tool_class and tool_name and spellings != {(tool_class, tool_name)}:
             shown = "; ".join(f"{tool_class} / {tool_name}" for tool_class, tool_name in sorted(spellings))
             issues.append(
                 issue(
                     "warning",
                     "label_spelling",
                     "Taxonomy",
-                    f"Labels differ only by capitalization or spacing: {shown}.",
+                    f"Use lowercase labels with underscores between words: "
+                    f"{shown} → {tool_class} / {tool_name}.",
                 )
             )
 

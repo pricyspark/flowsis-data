@@ -2,7 +2,6 @@
 
 import argparse
 import csv
-import unicodedata
 from datetime import datetime
 from fractions import Fraction
 from pathlib import Path
@@ -11,6 +10,7 @@ from annotations import (
     BACKGROUND_FOLDER,
     IMAGE_OBJECT_FIELDS,
     assign_capture_sessions,
+    normalize_label,
     read_csv,
     stable_media_id,
     validate_instance_metadata,
@@ -51,14 +51,6 @@ def sort_key(value: str) -> tuple[int, int | str]:
         return 0, int(value)
     except ValueError:
         return 1, value.lower()
-
-
-def normalize_label(value: str) -> str:
-    separated = "".join(
-        " " if unicodedata.category(character).startswith("P") else character
-        for character in value
-    )
-    return "_".join(separated.lower().split())
 
 
 def prompt_required(label: str) -> str:

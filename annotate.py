@@ -23,6 +23,7 @@ from annotations import (
     image_mask_path,
     is_background_image,
     load_taxonomy_aliases,
+    normalize_label,
     normalize_tool_name,
     read_csv,
     stable_media_id,
@@ -1097,7 +1098,10 @@ def annotate_images(args: argparse.Namespace) -> None:
                 normalized = [
                     {
                         **source,
-                        "Tool Name": normalize_tool_name(source["Tool Name"], aliases),
+                        "Tool Class": normalize_label(source["Tool Class"]),
+                        "Tool Name": normalize_label(
+                            normalize_tool_name(source["Tool Name"], aliases)
+                        ),
                     }
                     for source in instances
                 ]
