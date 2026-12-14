@@ -1,10 +1,13 @@
-"""Review orientation, then normalize every video frame using the blue markers."""
+"""Review orientation and save consecutive runs of marker-framed video."""
 
 import argparse
 import json
+import re
+from collections.abc import Iterator
 from fractions import Fraction
+from itertools import chain, groupby
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import TemporaryDirectory
 
 import av
 import cv2
@@ -22,6 +25,7 @@ ROOT = Path(__file__).resolve().parent / "data"
 SOURCE_DIR = ROOT / "raw-videos"
 OUTPUT_DIR = ROOT / "videos"
 VIDEO_EXTENSIONS = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".mts", ".m2ts", ".webm"}
+CLIP_STEM = re.compile(r"(.+)\.frames-[0-9]{6,}-[0-9]{6,}", re.DOTALL)
 
 
 def parse_args() -> argparse.Namespace:
@@ -114,124 +118,192 @@ def review_orientation(image: np.ndarray, source: Path) -> int | None:
     return turns if accepted else None
 
 
-def save_cropped_video(source: Path, destination: Path) -> int | None:
-    """Publish only a complete video; return its frame count or None on user quit."""
-    temporary: Path | None = None
-    try:
-        with av.open(str(source)) as container:
-            if len(container.streams.video) != 1:
-                raise ValueError("expected exactly one video stream")
-            stream = container.streams.video[0]
-            frames = container.decode(stream)
-            first = next(frames, None)
-            if first is None:
-                raise ValueError("video contains no decoded frames")
-            if first.is_corrupt or first.pts is None or first.time_base is None:
-                raise ValueError("frame 1 is corrupt or has no presentation timestamp")
-            turns = review_orientation(first.to_ndarray(format="bgr24"), source)
-            if turns is None:
-                return None
+def existing_outputs(destination: Path) -> list[Path]:
+    """Find the complete video or numbered clips belonging to this source stem."""
+    if not destination.parent.is_dir():
+        return []
+    outputs = []
+    for path in destination.parent.iterdir():
+        if path.suffix != ".mp4":
+            continue
+        clip = CLIP_STEM.fullmatch(path.stem)
+        if path.is_file() and (
+            path == destination or (clip and clip[1] == destination.stem)
+        ):
+            outputs.append(path)
+    return sorted(outputs)
 
-            time_base = Fraction(first.time_base)
-            start_time = first.pts * time_base
-            previous_time: Fraction | None = None
+
+def crop_frames(
+    frames: Iterator[av.VideoFrame],
+    source: Path,
+    destination: Path,
+    turns: int,
+    start_time: Fraction,
+    time_base: Fraction,
+    expected_count: int,
+) -> Iterator[tuple[int, av.VideoFrame | None]]:
+    """Yield source frame numbers and crops, with None marking framing failures."""
+    previous_time: Fraction | None = None
+    tracker = MarkerTracker()
+    count = 0
+    for count, decoded in enumerate(frames, start=1):
+        if decoded.is_corrupt or decoded.pts is None or decoded.time_base is None:
+            raise ValueError(f"frame {count} is corrupt or has no timestamp")
+        timestamp = decoded.pts * decoded.time_base
+        if previous_time is not None and timestamp <= previous_time:
+            raise ValueError(f"frame {count} has a non-increasing timestamp")
+        previous_time = timestamp
+        elapsed = timestamp - start_time
+        pixels = rotate_frame(decoded.to_ndarray(format="bgr24"), turns)
+        if count % 100 == 0:
+            print(f"  {source.name}: {count} frames processed", flush=True)
+        try:
+            corners = tracker.find_corners(pixels, float(elapsed))
+            cropped = warp_quad_to_square(pixels, corners, size=CROP_SIZE)
+        except (MarkerDetectionError, cv2.error) as error:
+            failure_path = (
+                destination.parent
+                / "conversion-failures"
+                / destination.stem
+                / f"frame-{count:06d}.png"
+            )
+            try:
+                save_failure_frame(
+                    pixels,
+                    failure_path,
+                    {
+                        "source": str(source.resolve()),
+                        "frame_number": count,
+                        "frame_index": count - 1,
+                        "timestamp_seconds": float(elapsed),
+                        "source_pts": decoded.pts,
+                        "source_time_base": str(decoded.time_base),
+                        "rotation_degrees_clockwise": turns * 90,
+                        "error": str(error),
+                        "search_bounds": (
+                            tracker.search_bounds.tolist()
+                            if tracker.search_bounds is not None
+                            else []
+                        ),
+                    },
+                )
+                diagnostic = f"failed frame saved to {failure_path}"
+            except (OSError, cv2.error) as save_error:
+                diagnostic = f"could not save failed frame: {save_error}"
+            print(
+                f"Warning: {source}: frame {count} at {float(elapsed):.3f}s: "
+                f"{error}; {diagnostic}",
+                flush=True,
+            )
             tracker = MarkerTracker()
-            rate = Fraction(stream.average_rate or stream.guessed_rate or 30)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            with NamedTemporaryFile(
-                prefix=f".{destination.stem}.",
-                suffix=".convert-tmp.mp4",
-                dir=destination.parent,
-                delete=False,
-            ) as handle:
-                temporary = Path(handle.name)
+            yield count, None
+            continue
 
-            with av.open(
-                str(temporary), mode="w", options={"movflags": "+faststart"}
-            ) as output:
-                encoded = output.add_stream("libx264", rate=rate)
-                encoded.width = encoded.height = CROP_SIZE
-                encoded.pix_fmt = "yuv420p"
-                encoded.time_base = encoded.codec_context.time_base = time_base
-                encoded.codec_context.gop_size = max(1, round(rate))
-                encoded.options = {"crf": "18", "preset": "medium"}
-                count = 0
-                decoded = first
-                while decoded is not None:
-                    count += 1
-                    if (
-                        decoded.is_corrupt
-                        or decoded.pts is None
-                        or decoded.time_base is None
-                    ):
-                        raise ValueError(f"frame {count} is corrupt or has no timestamp")
-                    timestamp = decoded.pts * decoded.time_base
-                    if previous_time is not None and timestamp <= previous_time:
-                        raise ValueError(f"frame {count} has a non-increasing timestamp")
-                    previous_time = timestamp
-                    pixels = rotate_frame(decoded.to_ndarray(format="bgr24"), turns)
-                    try:
-                        corners = tracker.find_corners(
-                            pixels, float(timestamp - start_time)
-                        )
-                        cropped = warp_quad_to_square(pixels, corners, size=CROP_SIZE)
-                    except MarkerDetectionError as error:
-                        failure_path = (
-                            destination.parent
-                            / "conversion-failures"
-                            / destination.stem
-                            / f"frame-{count:06d}.png"
-                        )
-                        try:
-                            save_failure_frame(
-                                pixels,
-                                failure_path,
-                                {
-                                    "source": str(source.resolve()),
-                                    "frame_number": count,
-                                    "frame_index": count - 1,
-                                    "timestamp_seconds": float(timestamp - start_time),
-                                    "source_pts": decoded.pts,
-                                    "source_time_base": str(decoded.time_base),
-                                    "rotation_degrees_clockwise": turns * 90,
-                                    "error": str(error),
-                                    "search_bounds": (
-                                        tracker.search_bounds.tolist()
-                                        if tracker.search_bounds is not None
-                                        else []
-                                    ),
-                                },
-                            )
-                            diagnostic = f"failed frame saved to {failure_path}"
-                        except (OSError, cv2.error) as save_error:
-                            diagnostic = f"could not save failed frame: {save_error}"
-                        raise MarkerDetectionError(
-                            f"frame {count} at {float(timestamp - start_time):.3f}s: "
-                            f"{error}; {diagnostic}"
-                        ) from error
-                    frame = av.VideoFrame.from_ndarray(cropped, format="bgr24")
-                    frame.time_base = time_base
-                    frame.pts = round((timestamp - start_time) / time_base)
-                    frame.duration = round(
-                        decoded.duration * decoded.time_base / time_base
-                    )
-                    for packet in encoded.encode(frame):
-                        output.mux(packet)
-                    if count % 100 == 0:
-                        print(f"  {source.name}: {count} frames processed", flush=True)
-                    decoded = next(frames, None)
+        frame = av.VideoFrame.from_ndarray(cropped, format="bgr24")
+        frame.time_base = time_base
+        frame.pts = round(elapsed / time_base)
+        frame.duration = round(decoded.duration * decoded.time_base / time_base)
+        yield count, frame
 
-                if stream.frames and count != stream.frames:
-                    raise ValueError(
-                        f"decoded {count} frames, but the source reports {stream.frames}"
+    if expected_count and count != expected_count:
+        raise ValueError(
+            f"decoded {count} frames, but the source reports {expected_count}"
+        )
+
+
+def encode_clip(
+    frames: Iterator[tuple[int, av.VideoFrame | None]],
+    path: Path,
+    rate: Fraction,
+    time_base: Fraction,
+) -> tuple[int, int]:
+    first_number, first_frame = next(frames)
+    assert first_frame is not None and first_frame.pts is not None
+    start_pts = first_frame.pts
+    with av.open(
+        str(path), mode="w", format="mp4", options={"movflags": "+faststart"}
+    ) as output:
+        encoded = output.add_stream("libx264", rate=rate)
+        encoded.width = encoded.height = CROP_SIZE
+        encoded.pix_fmt = "yuv420p"
+        encoded.time_base = encoded.codec_context.time_base = time_base
+        encoded.codec_context.gop_size = max(1, round(rate))
+        encoded.options = {"crf": "18", "preset": "medium"}
+        for number, frame in chain(((first_number, first_frame),), frames):
+            assert frame is not None and frame.pts is not None
+            frame.pts -= start_pts
+            for packet in encoded.encode(frame):
+                output.mux(packet)
+        for packet in encoded.encode():
+            output.mux(packet)
+    return first_number, number
+
+
+def save_cropped_video(source: Path, destination: Path) -> int | None:
+    """Save all successful runs and return their total frame count, or None on quit."""
+    with av.open(str(source)) as container:
+        if len(container.streams.video) != 1:
+            raise ValueError("expected exactly one video stream")
+        stream = container.streams.video[0]
+        frames = container.decode(stream)
+        first = next(frames, None)
+        if first is None:
+            raise ValueError("video contains no decoded frames")
+        if first.is_corrupt or first.pts is None or first.time_base is None:
+            raise ValueError("frame 1 is corrupt or has no presentation timestamp")
+        turns = review_orientation(first.to_ndarray(format="bgr24"), source)
+        if turns is None:
+            return None
+
+        time_base = Fraction(first.time_base)
+        rate = Fraction(stream.average_rate or stream.guessed_rate or 30)
+        crops = crop_frames(
+            chain((first,), frames),
+            source,
+            destination,
+            turns,
+            first.pts * time_base,
+            time_base,
+            stream.frames,
+        )
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(
+            prefix=".video-convert-", dir=destination.parent
+        ) as tmp:
+            clips: list[tuple[Path, int, int]] = []
+            had_gap = False
+            for success, run in groupby(crops, key=lambda item: item[1] is not None):
+                if success:
+                    temporary = Path(tmp) / str(len(clips))
+                    start, end = encode_clip(run, temporary, rate, time_base)
+                    clips.append((temporary, start, end))
+                else:
+                    had_gap = True
+
+            if not clips:
+                raise MarkerDetectionError("no frames could be framed and cropped")
+
+            old_outputs = set(existing_outputs(destination))
+            published: set[Path] = set()
+            try:
+                for temporary, start, end in clips:
+                    output = (
+                        destination.with_name(
+                            f"{destination.stem}.frames-{start:06d}-{end:06d}.mp4"
+                        )
+                        if had_gap
+                        else destination
                     )
-                for packet in encoded.encode():
-                    output.mux(packet)
-            temporary.replace(destination)
-            return count
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+                    temporary.replace(output)
+                    published.add(output)
+                for stale in old_outputs - published:
+                    stale.unlink()
+            except BaseException:
+                for output in published:
+                    output.unlink(missing_ok=True)
+                raise
+    return sum(end - start + 1 for _, start, end in clips)
 
 
 def main(
@@ -261,20 +333,29 @@ def main(
         for source in sources
     ]
     if len(set(destinations)) != len(destinations):
-        raise ValueError("raw videos share an output path; rename files with the same stem")
+        raise ValueError(
+            "raw videos share an output path; rename files with the same stem"
+        )
+
+    if any(CLIP_STEM.fullmatch(destination.stem) for destination in destinations):
+        raise ValueError(
+            "raw video stems ending in .frames-START-END are reserved for clips"
+        )
 
     failures: list[tuple[Path, str]] = []
     for source, destination in zip(sources, destinations, strict=True):
-        if destination.exists() and not force:
-            print(f"Skipping existing file: {destination}")
+        previous_outputs = existing_outputs(destination)
+        if previous_outputs and not force:
+            print(f"Skipping {source}: {len(previous_outputs)} existing MP4(s)")
             continue
         try:
             count = save_cropped_video(source, destination)
         except (av.error.FFmpegError, OSError, ValueError) as error:
             removal = ""
-            if force and destination.exists():
-                destination.unlink()
-                removal = "; existing MP4 removed"
+            if force and previous_outputs:
+                for output in previous_outputs:
+                    output.unlink(missing_ok=True)
+                removal = f" ({len(previous_outputs)} existing MP4(s) removed)"
             reason = f"{error}{removal}"
             failures.append((source.relative_to(source_dir), reason))
             print(f"Warning: skipping entire video {source}: {reason}", flush=True)
@@ -282,7 +363,10 @@ def main(
         if count is None:
             print("Conversion stopped by user.")
             break
-        print(f"{source} -> {destination} ({count} frames)")
+        outputs = existing_outputs(destination)
+        print(f"{source}: saved {count} frames across {len(outputs)} MP4(s)")
+        for output in outputs:
+            print(f"  {output}")
 
     if failures:
         print(f"\nWarning: {len(failures)} video(s) could not be converted:")

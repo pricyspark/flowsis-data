@@ -66,19 +66,26 @@ def test_conversion_preserves_every_frame_and_variable_timing(tmp_path, conversi
     pixels = frames[0].to_ndarray(format="bgr24")
     red = pixels[..., 2].astype(float) - pixels[..., 0]
     assert red[:32, 32:].mean() > red[:32, :32].mean() + 10
-    assert not list(tmp_path.glob(".*.convert-tmp.mp4"))
+    assert not list(tmp_path.glob(".video-convert-*"))
 
 
-def test_missing_marker_discards_entire_video(tmp_path, conversion):
+def test_missing_marker_splits_video_and_preserves_diagnostic(tmp_path, conversion):
     source, destination = tmp_path / "raw.mp4", tmp_path / "out.mp4"
     bad = marked_frame()
     bad[:256, :256] = 180
     write_video(source, [marked_frame(), bad, marked_frame()])
-    with pytest.raises(MarkerDetectionError, match="frame 2 at"):
-        video_convert.save_cropped_video(source, destination)
+    assert video_convert.save_cropped_video(source, destination) == 2
     assert not destination.exists()
+    clips = sorted(tmp_path.glob("out.frames-*.mp4"))
+    assert [clip.name for clip in clips] == [
+        "out.frames-000001-000001.mp4",
+        "out.frames-000003-000003.mp4",
+    ]
+    for clip in clips:
+        with av.open(str(clip)) as container:
+            assert [frame.time for frame in container.decode(video=0)] == [0.0]
     assert source.exists()
-    assert not list(tmp_path.glob(".*.convert-tmp.mp4"))
+    assert not list(tmp_path.glob(".video-convert-*"))
     failure = tmp_path / "conversion-failures/out/frame-000002.png"
     metadata = json.loads(failure.with_suffix(".json").read_text())
     with av.open(str(source)) as container:
@@ -96,17 +103,71 @@ def test_missing_marker_discards_entire_video(tmp_path, conversion):
 
 
 def test_diagnostic_write_failure_preserves_detection_error(
-    tmp_path, monkeypatch, conversion
+    tmp_path, monkeypatch, conversion, capsys
 ):
     source, destination = tmp_path / "raw.mp4", tmp_path / "out.mp4"
     write_video(source, [np.full((512, 512, 3), 180, dtype=np.uint8)])
     monkeypatch.setattr(cv2, "imwrite", lambda path, pixels: False)
-    with pytest.raises(MarkerDetectionError) as caught:
+    with pytest.raises(MarkerDetectionError, match="no frames could be framed"):
         video_convert.save_cropped_video(source, destination)
-    assert "no blue marker found" in str(caught.value)
-    assert "could not save failed frame" in str(caught.value)
+    warning = capsys.readouterr().out
+    assert "no blue marker found" in warning
+    assert "could not save failed frame" in warning
     assert not destination.exists()
-    assert not list(tmp_path.glob(".*.convert-tmp.mp4"))
+    assert not list(tmp_path.glob(".video-convert-*"))
+
+
+def test_crop_error_splits_video(tmp_path, monkeypatch, conversion):
+    source, destination = tmp_path / "raw.mp4", tmp_path / "out.mp4"
+    write_video(source, [marked_frame()] * 3)
+    warp = video_convert.warp_quad_to_square
+    attempts = 0
+
+    def fail_second_crop(image, corners, size):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            raise cv2.error("crop failed")
+        return warp(image, corners, size)
+
+    monkeypatch.setattr(video_convert, "warp_quad_to_square", fail_second_crop)
+    assert video_convert.save_cropped_video(source, destination) == 2
+    assert [clip.name for clip in sorted(tmp_path.glob("out*.mp4"))] == [
+        "out.frames-000001-000001.mp4",
+        "out.frames-000003-000003.mp4",
+    ]
+
+
+def test_batch_skips_existing_clips_and_force_replaces_them(tmp_path, conversion):
+    raw, output = tmp_path / "raw", tmp_path / "output"
+    source = raw / "12/opening.mov"
+    destination = output / "12/opening.mp4"
+    good = marked_frame()
+    bad = np.full_like(good, 180)
+    write_video(source, [bad, good, good, bad, bad, good, bad], (0, 1, 3, 4, 5, 7, 8))
+
+    assert video_convert.main(False, raw, output) == 0
+    clips = sorted(destination.parent.glob("*.mp4"))
+    assert [clip.name for clip in clips] == [
+        "opening.frames-000002-000003.mp4",
+        "opening.frames-000006-000006.mp4",
+    ]
+    with av.open(str(clips[0])) as container:
+        assert [frame.time for frame in container.decode(video=0)] == pytest.approx(
+            [0, 0.2]
+        )
+
+    write_video(source, [good])
+    assert video_convert.main(False, raw, output) == 0
+    assert sorted(destination.parent.glob("*.mp4")) == clips
+    assert video_convert.main(True, raw, output) == 0
+    assert list(destination.parent.glob("*.mp4")) == [destination]
+
+    write_video(source, [good, bad])
+    assert video_convert.main(True, raw, output) == 0
+    assert list(destination.parent.glob("*.mp4")) == [
+        destination.with_name("opening.frames-000001-000001.mp4")
+    ]
 
 
 def test_default_output_is_2160_square(tmp_path, monkeypatch):
@@ -137,7 +198,7 @@ def test_batch_continues_after_failure_and_force_removes_old_output(
     assert failure.is_file()
     assert f"failed frame saved to {failure}" in warning
     assert json.loads(failure.with_suffix(".json").read_text())["frame_number"] == 1
-    assert not list(output.rglob(".*.convert-tmp.mp4"))
+    assert not list(output.rglob(".video-convert-*"))
 
 
 def test_existing_output_skipped_and_quit_preserves_it(tmp_path, monkeypatch, conversion):
@@ -154,7 +215,7 @@ def test_existing_output_skipped_and_quit_preserves_it(tmp_path, monkeypatch, co
     assert video_convert.main(False, raw, output) == 0
     assert video_convert.main(True, raw, output) == 0
     assert destination.read_bytes() == b"old output"
-    assert not list(output.rglob(".*.convert-tmp.mp4"))
+    assert not list(output.rglob(".video-convert-*"))
 
 
 def test_colliding_names_rejected_before_conversion(tmp_path):
@@ -189,13 +250,20 @@ def test_orientation_repeats_until_accept_and_handles_quit(monkeypatch):
 
 def test_interruption_cleans_up_temporary_output(tmp_path, monkeypatch, conversion):
     source, destination = tmp_path / "raw.mp4", tmp_path / "out.mp4"
-    write_video(source, [marked_frame()])
+    good = marked_frame()
+    write_video(source, [good, np.full_like(good, 180), good])
+    warp = video_convert.warp_quad_to_square
+    attempts = 0
 
     def interrupt(image, corners, size):
-        raise KeyboardInterrupt
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            raise KeyboardInterrupt
+        return warp(image, corners, size)
 
     monkeypatch.setattr(video_convert, "warp_quad_to_square", interrupt)
     with pytest.raises(KeyboardInterrupt):
         video_convert.save_cropped_video(source, destination)
-    assert not destination.exists()
-    assert not list(tmp_path.glob(".*.convert-tmp.mp4"))
+    assert not list(tmp_path.glob("out*.mp4"))
+    assert not list(tmp_path.glob(".video-convert-*"))

@@ -1371,18 +1371,24 @@ requires four observed markers. Prediction only guides the search; it does not
 replace missing observations. The crop uses each frame's detected coordinates,
 with the existing inward margin; Gaussian output smoothing is not integrated.
 
-A failed marker check rejects the whole converted video and saves the oriented,
-uncropped frame plus JSON context under
+A failed marker check or crop ends the current clip. Conversion resumes with
+a fresh marker search on the next frame. Each uninterrupted run becomes its own
+MP4, including a run of one frame. For example, `opening.frames-000001-000120.mp4`
+and `opening.frames-000122-000300.mp4` are both from `opening` and omit source
+frame 121. The ranges are one-based and inclusive. Each clip starts at time zero
+and keeps the source timing within its range. A fully successful video is saved
+as `opening.mp4`. Raw video stems ending in the clip range format are reserved.
+
+Each failed frame is saved as an oriented, uncropped PNG with JSON context under
 `data/videos/<Tool ID>/conversion-failures/<video stem>/`. The warning prints
 the PNG path; the JSON includes the attempted search bounds when tracking had
-already initialized. Originals remain untouched. `--source-dir` and
-`--output-dir` can override the default directories. Failed forced conversion
-removes the old MP4, consistent with image conversion.
+already initialized. `--force` replaces a source's previous outputs and removes
+them if conversion yields no usable video. `--source-dir` and `--output-dir`
+can override the default directories.
 
 See [marker detection experiments](marker_detection_experiments.md) for the
 tested approaches, known limitations, and suggested follow-up tests.
 
-Converted MP4s use paths such as `data/videos/12/opening.mp4`.
 Each video must contain at most the one known physical instrument, already
 identified in `image_object_manifest.csv`. The tool can be absent or fully
 occluded in individual frames. Conflicting image class/name metadata is reported
