@@ -1191,6 +1191,15 @@ def annotate_videos(args: argparse.Namespace) -> None:
     device = torch.device(
         args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     )
+    if args.device is None and device.type == "cpu":
+        reason = (
+            "PyTorch was built without CUDA support"
+            if torch.version.cuda is None
+            else "PyTorch cannot access a CUDA device"
+        )
+        print(f"SAM3 device: cpu ({reason}).", flush=True)
+    else:
+        print(f"SAM3 device: {device}.", flush=True)
     backend = Sam3VideoBackend(args.model, device, args.threshold)
     for number, video in select_videos(args, videos):
         print(
@@ -1286,7 +1295,10 @@ def add_video_commands(
         help="Invalidate existing masks/review and replace extracted frames.",
     )
     review.add_argument("--model", default="facebook/sam3")
-    review.add_argument("--device")
+    review.add_argument(
+        "--device",
+        help="SAM3 inference device (default: CUDA when available, otherwise CPU).",
+    )
     review.add_argument("--threshold", type=float, default=0.5)
     review.add_argument(
         "--refine-crop",
