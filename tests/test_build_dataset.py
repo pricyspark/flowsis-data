@@ -139,6 +139,14 @@ def test_review_latest_decision_wins(source):
     assert skipped == {"not_accepted": 1}
 
 
+@pytest.mark.parametrize("decision", ["pending", "accepted", "in_progress", "rejected"])
+def test_unknown_image_review_fails(source, decision):
+    with (source / "image_review.jsonl").open("a") as stream:
+        stream.write(json.dumps({"key": "missing-image", "decision": decision}) + "\n")
+    with pytest.raises(ValueError, match="unknown images.*missing-image"):
+        build_rows(source)
+
+
 @pytest.mark.parametrize("split_by", ["tool", "sample"])
 def test_missing_sample_ids_are_only_excluded_in_sample_mode(source, split_by):
     path = source / "image_manifest.csv"

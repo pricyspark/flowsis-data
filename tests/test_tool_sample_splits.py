@@ -16,6 +16,7 @@ def row(tool, sample, category=0, *, video="", session=None):
         "image_id": f"image-{sample}-{tool}",
         "sample_id": sample,
         "video_id": video,
+        "source_video_id": video,
         "capture_session_id": session or f"session-{sample}",
         "tool_ids": [tool],
         "base_eligible": True,
@@ -96,6 +97,15 @@ def test_mixed_scene_quarantines_entire_sample_and_connected_video(rows):
     assert report["known_companion_tool_ids_in_unseen_test"] == ["1"]
 
 
+def test_source_recording_quarantines_distinct_converted_clips(rows):
+    first = row("0", "first-clip", video="clip-1")
+    second = row("1", "second-clip", video="clip-2")
+    first["source_video_id"] = second["source_video_id"] = "recording"
+    rows += [first, second]
+    assignments, _ = split_tool_samples(rows, unseen_tool_ids=["0"])
+    assert assignments[-2:] == ["test_unseen", "test_unseen"]
+
+
 def test_session_grouping_is_transitive(rows):
     rows[4]["capture_session_id"] = rows[0]["capture_session_id"]
     assignments, _ = split_tool_samples(rows, unseen_tool_ids=["0"], group_by="session")
@@ -156,7 +166,8 @@ def test_insufficient_independent_captures_fails():
         split_tool_samples(rows, unseen_tool_ids=["0"])
 
 
-def test_export_round_trip_and_manifest(rows, tmp_path, monkeypatch):
+@pytest.mark.parametrize("test_size", [0, 0.1])
+def test_export_round_trip_and_manifest(rows, tmp_path, monkeypatch, test_size):
     monkeypatch.setattr(builder, "audit_masks", lambda *a, **kw: {"overlaps": []})
     monkeypatch.setattr(
         builder,
@@ -170,12 +181,16 @@ def test_export_round_trip_and_manifest(rows, tmp_path, monkeypatch):
         split_by="tool-sample",
         unseen_tool_ids=["0"],
         validation_size=0.1,
-        test_size=0.1,
+        test_size=test_size,
     )
     loaded = load_from_disk(output)
-    assert set(loaded) == {"train", "validation", "test_known", "test_unseen"}
+    expected = {"train", "validation", "test_unseen"}
+    if test_size:
+        expected.add("test_known")
+    assert set(loaded) == expected
     report = json.loads((output / "build_report.json").read_text())
     manifest = json.loads((output / "split_assignments.json").read_text())
+    assert set(report["splits"]) == expected
     assert report["physical_tool_holdout"]["unseen_tool_ids"] == ["0"]
     assert report["augmentation_recommendation"]["rotation_degrees"] == [-22.5, 22.5]
     assert len(manifest["assignments"]) == len(rows)
@@ -202,3 +217,36 @@ def test_holdouts_have_video_and_multi_tool_groups_when_available(rows):
         part = [item for item, name in zip(rows, assignments) if name == split]
         assert any(item["video_id"] for item in part)
         assert any(len(item["objects"]) > 1 for item in part)
+
+
+def test_validation_covers_classes_without_sacrificing_video_training():
+    rows = [row("held", "held")]
+    rows.extend(
+        row(
+            "common",
+            f"common-{capture}",
+            video=f"video-{capture}" if capture < 2 else "",
+        )
+        for capture in range(8)
+    )
+    for category in (1, 2, 3):
+        tool = f"rare-{category}"
+        rows.extend(
+            [
+                row(tool, f"{tool}-video", category, video=f"video-{tool}"),
+                row(tool, f"{tool}-still", category),
+            ]
+        )
+    rows.append(row("singleton", "singleton", 4, video="singleton-video"))
+
+    assignments, report = split_tool_samples(
+        rows, unseen_tool_ids=["held"], validation_size=0.25, test_size=0, seed=42
+    )
+    splits = report["splits"]
+    assert splits["train"]["supervised_class_ids"] == [0, 1, 2, 3, 4]
+    assert splits["train"]["supervised_video_class_ids"] == [0, 1, 2, 3, 4]
+    assert splits["validation"]["supervised_class_ids"] == [0, 1, 2, 3]
+    assert splits["validation"]["supervised_video_class_ids"] == [0]
+    assert splits["validation"]["capture_groups"] == 4
+    assert assignments[0] == "test_unseen"
+    assert assignments[-1] == "train"

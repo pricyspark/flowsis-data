@@ -7,7 +7,13 @@ import os
 import shutil
 from pathlib import Path
 
-from annotations import CAPTURE_SESSION_FIELD, IMAGE_OBJECT_FIELDS, read_csv, write_csv
+from annotations import (
+    CAPTURE_SESSION_FIELD,
+    IMAGE_OBJECT_FIELDS,
+    read_csv,
+    source_video_id,
+    write_csv,
+)
 from video_data import (
     VideoLog,
     file_hash,
@@ -53,6 +59,7 @@ def export_video_training(args: argparse.Namespace) -> None:
     objects: list[dict[str, str]] = []
     accepted: list[str] = []
     for _, video in select_videos(args, videos):
+        source_id = source_video_id(video["Filepath"])
         selected = [row for row in frames if row["Video ID"] == video["Video ID"]]
         for run in accepted_frame_runs(root, video, selected, log, min_frames=min_frames):
             sequence_id = f"{video['Video ID']}:run-{run[0]['Frame Index']}"
@@ -78,6 +85,7 @@ def export_video_training(args: argparse.Namespace) -> None:
                         "Angle": "",
                         CAPTURE_SESSION_FIELD: video[CAPTURE_SESSION_FIELD],
                         "Video ID": video["Video ID"],
+                        "Source Video ID": source_id,
                         "Sequence ID": sequence_id,
                         "Frame Index": row["Frame Index"],
                         "Timestamp Seconds": row["Timestamp Seconds"],
@@ -122,6 +130,7 @@ def export_video_training(args: argparse.Namespace) -> None:
         "Image ID",
         CAPTURE_SESSION_FIELD,
         "Video ID",
+        "Source Video ID",
         "Sequence ID",
         "Frame Index",
         "Timestamp Seconds",

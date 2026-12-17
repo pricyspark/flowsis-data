@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import re
 from collections.abc import Iterator
 from fractions import Fraction
 from itertools import chain, groupby
@@ -13,6 +12,7 @@ import av
 import cv2
 import numpy as np
 
+from annotations import CLIP_STEM
 from marker_tracking import MarkerTracker
 from square_crop import (
     CROP_SIZE,
@@ -25,7 +25,6 @@ ROOT = Path(__file__).resolve().parent / "data"
 SOURCE_DIR = ROOT / "raw-videos"
 OUTPUT_DIR = ROOT / "videos"
 VIDEO_EXTENSIONS = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".mts", ".m2ts", ".webm"}
-CLIP_STEM = re.compile(r"(.+)\.frames-[0-9]{6,}-[0-9]{6,}", re.DOTALL)
 
 
 def parse_args() -> argparse.Namespace:

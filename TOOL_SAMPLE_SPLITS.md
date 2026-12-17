@@ -1,7 +1,7 @@
 # Unseen-tool and unseen-capture evaluation
 
 Use `--split-by tool-sample` to export `train`, `validation`, `test_known`, and
-`test_unseen`. Legacy tool/sample/session/section modes retain their behavior.
+`test_unseen`. Set `--test-size 0` to use only validation and unseen-tool testing.
 
 ```bash
 conda activate flowsis-data
@@ -28,15 +28,19 @@ verbatim from source metadata: fix inconsistent spellings there before export.
   Use `--unseen-tool-ids ID1 ID2 ...` for a predefined identity holdout instead.
 - Withhold entire connected capture groups containing selected tools, including
   frames where only a known companion appears. Groups connect shared Sample IDs
-  and Video IDs; `--capture-grouping session` also connects capture sessions.
+  and Video IDs, including all converted clips of the same original recording;
+  `--capture-grouping session` also connects capture sessions.
 - Reserve training groups covering all remaining physical tools and supervised
   labels. Use scikit-learn GroupShuffleSplit to allocate the other groups to
   validation and known-tool testing. Selection never uses model scores.
 - Video, multi-tool and background coverage is required in each known-tool split
   when enough free groups exist; otherwise the report records a warning. Among
-  1,024 seeded GroupShuffleSplit candidates, selection minimizes validation/test
-  row-count deviation subject to these metadata constraints. It never uses model
-  performance. A failed feasible draw search raises an actionable error.
+  1,024 seeded GroupShuffleSplit candidates, selection prioritizes training video
+  class coverage, then supervised class coverage in validation and known-tool
+  testing, then video class coverage in those splits, and finally row-count
+  deviation. Whole-capture swaps can improve the same criteria while preserving
+  known-tool and training-class coverage. Selection uses metadata alone. A failed
+  feasible draw search raises an actionable error.
 - Validation/test-size fractions refer to the remaining capture-group count,
   rounded up, after novel-tool quarantine. They do not refer to image counts.
   Their nominal training remainder is 80% in the example. Unequal group sizes,
@@ -50,18 +54,19 @@ verbatim from source metadata: fix inconsistent spellings there before export.
   separately. No automatic target-filtered metrics are added by this splitter.
 - Impossible requests fail with a coverage explanation; tools are not silently
   leaked into training to meet fractions. Add captures or lower requested sizes.
-- Videos remain whole; combining this mode with section splitting is rejected.
-  Existing first-contiguous-accepted-video-run selection is unchanged.
+- Original recordings remain whole; combining this mode with section splitting
+  is rejected. Every eligible contiguous accepted run is retained as an
+  independent temporal sequence within the recording's assigned split.
 
 `build_report.json` records tools/group counts and class coverage.
-`split_assignments.json` freezes image/frame-to-split assignments and held-out IDs.
-Keep both with the export; adding annotations and rebuilding can change membership.
-The manifest records assignments; it is not currently an import/replay option.
+`split_assignments.json` records image/frame-to-split assignments and held-out IDs
+for the export. Keep both for experiment reproducibility. Future builds compute
+new assignments against the current eligible data and split parameters.
 
 Training uses the normal `train` and `validation` names. For evaluation choose
-`--split test_known` and `--split test_unseen` explicitly where the evaluator accepts
-`--split`; there is deliberately no pooled `test` alias. Do not use either test
-cohort for checkpoint selection. Existing models trained on held-out identities
+`--split test_unseen`, or `--split test_known` when a known-tool test split was
+requested. The splits are evaluated separately. Do not use either test cohort
+for checkpoint selection. Existing models trained on held-out identities
 cannot be described as unseen-tool models; use compatible clean initialization.
 This is within-category physical-instance generalization, not novel-class learning.
 

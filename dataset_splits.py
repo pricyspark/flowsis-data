@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import random
 from collections import defaultdict
+from itertools import combinations
 from typing import Literal
 
 from dataset_schema import ImageRecord
@@ -25,7 +26,11 @@ def capture_groups(
     for index, row in enumerate(rows):
         if not row["sample_id"] and not row["video_id"]:
             raise ValueError(f"Missing Sample ID for {row['image_id']}")
-        keys = [("sample", row["sample_id"]), ("video", row["video_id"])]
+        keys = [
+            ("sample", row["sample_id"]),
+            ("video", row["video_id"]),
+            ("source_video", row.get("source_video_id", "")),
+        ]
         if group_by == "session":
             if not row["capture_session_id"]:
                 raise ValueError(f"Missing capture session for {row['image_id']}")
@@ -85,9 +90,11 @@ def split_tool_samples(
     supervised: list[set[str]] = []
     tool_labels: dict[str, set[int]] = defaultdict(set)
     group_labels: list[set[int]] = []
+    group_video_labels: list[set[int]] = []
     for group in groups:
         visible: set[str] = set()
         labels: set[int] = set()
+        video_labels: set[int] = set()
         for i in group:
             row = rows[i]
             if not row["base_eligible"]:
@@ -101,8 +108,11 @@ def split_tool_samples(
                     visible.add(obj["tool_id"])
                     tool_labels[obj["tool_id"]].add(obj["category"])
                     labels.add(obj["category"])
+                    if row["video_id"]:
+                        video_labels.add(obj["category"])
         supervised.append(visible)
         group_labels.append(labels)
+        group_video_labels.append(video_labels)
     if tools - tool_labels.keys():
         raise ValueError(
             f"Tools without visible base supervision: {sorted(tools - tool_labels.keys())}"
@@ -203,33 +213,72 @@ def split_tool_samples(
         if len(ids) >= 1 + holdouts
         and len(ids - anchors) >= holdouts + int(not bool(ids & anchors))
     }
-    best_draw: tuple[list[int], list[int], int] | None = None
-    best_error = math.inf
+    known_tools = tools - held
+    all_labels = set().union(*group_labels)
     remaining_rows = sum(len(groups[i]) for i in available)
+
+    def score(
+        train: set[int], validation: set[int], test: set[int]
+    ) -> tuple[int, int, int, int, int, float] | None:
+        cohorts = [cohort for cohort in (train, validation, test) if cohort]
+        if not all(ids & cohort for ids in enforced.values() for cohort in cohorts):
+            return None
+        if (
+            set().union(*(supervised[i] for i in train)) != known_tools
+            or set().union(*(group_labels[i] for i in train)) != all_labels
+        ):
+            return None
+        error = abs(
+            sum(len(groups[i]) for i in validation) - validation_size * remaining_rows
+        ) + abs(sum(len(groups[i]) for i in test) - test_size * remaining_rows)
+        return (
+            -len(set().union(*(group_video_labels[i] for i in train))),
+            -len(set().union(*(group_labels[i] for i in validation))),
+            -len(set().union(*(group_labels[i] for i in test))),
+            -len(set().union(*(group_video_labels[i] for i in validation))),
+            -len(set().union(*(group_video_labels[i] for i in test))),
+            error,
+        )
+
+    best_cohorts: list[set[int]] | None = None
+    best_score: tuple[int, int, int, int, int, float] | None = None
+    selected_draw = 0
     for attempt in range(1024):
         remaining, test_groups = draw(pool, test_count, seed + attempt * 2)
         remaining, val_groups = draw(remaining, val_count, seed + attempt * 2 + 1)
-        cohorts = [anchors | set(remaining)]
-        if val_count:
-            cohorts.append(set(val_groups))
-        if test_count:
-            cohorts.append(set(test_groups))
-        if all(ids & cohort for ids in enforced.values() for cohort in cohorts):
-            error = abs(
-                sum(len(groups[i]) for i in val_groups)
-                - validation_size * remaining_rows
-            )
-            error += abs(
-                sum(len(groups[i]) for i in test_groups) - test_size * remaining_rows
-            )
-            if error < best_error:
-                best_error = error
-                best_draw = val_groups, test_groups, attempt + 1
-    if best_draw is None:
+        cohorts = [anchors | set(remaining), set(val_groups), set(test_groups)]
+        candidate_score = score(*cohorts)
+        if candidate_score is not None and (
+            best_score is None or candidate_score < best_score
+        ):
+            best_score = candidate_score
+            best_cohorts = cohorts
+            selected_draw = attempt + 1
+    if best_cohorts is None or best_score is None:
         raise ValueError(
             "Could not allocate capture groups with video/multi-tool/background coverage; add captures or adjust fractions/grouping"
         )
-    val_groups, test_groups, selected_draw = best_draw
+
+    # Release training anchors when a capture in another split can replace their
+    # supervision. Swaps keep group counts fixed and improve the same score.
+    swaps = 0
+    while True:
+        improved = None
+        for left, right in combinations(range(len(best_cohorts)), 2):
+            for first in sorted(best_cohorts[left]):
+                for second in sorted(best_cohorts[right]):
+                    candidate = best_cohorts.copy()
+                    candidate[left] = (best_cohorts[left] - {first}) | {second}
+                    candidate[right] = (best_cohorts[right] - {second}) | {first}
+                    candidate_score = score(*candidate)
+                    if candidate_score is not None and candidate_score < best_score:
+                        best_score = candidate_score
+                        improved = candidate
+        if improved is None:
+            break
+        best_cohorts = improved
+        swaps += 1
+    _, val_groups, test_groups = best_cohorts
     group_splits = dict.fromkeys(available, "train")
     group_splits.update(dict.fromkeys(quarantined, "test_unseen"))
     group_splits.update(dict.fromkeys(test_groups, "test_known"))
@@ -240,6 +289,7 @@ def split_tool_samples(
             assignments[i] = group_splits[group_index]
     per_split = {}
     for name in ("train", "validation", "test_known", "test_unseen"):
+        split_groups = [i for i, split in group_splits.items() if split == name]
         ids = {
             tool
             for row, split in zip(rows, assignments, strict=True)
@@ -248,7 +298,13 @@ def split_tool_samples(
         }
         per_split[name] = {
             "tool_ids": sorted(ids),
-            "capture_groups": sum(s == name for s in group_splits.values()),
+            "capture_groups": len(split_groups),
+            "supervised_class_ids": sorted(
+                set().union(*(group_labels[i] for i in split_groups))
+            ),
+            "supervised_video_class_ids": sorted(
+                set().union(*(group_video_labels[i] for i in split_groups))
+            ),
         }
     assert not set(per_split["train"]["tool_ids"]) & held
     assert set(per_split["test_known"]["tool_ids"]) <= set(
@@ -272,7 +328,12 @@ def split_tool_samples(
         ],
         "capture_draw_candidates": 1024,
         "selected_capture_draw": selected_draw,
-        "capture_selection_rule": "metadata coverage, then minimum validation/test row-count deviation; no model scores",
+        "capture_refinement_swaps": swaps,
+        "capture_selection_rule": (
+            "training video class coverage, validation and known-test supervised "
+            "class coverage, validation and known-test video class coverage, "
+            "then minimum row-count deviation; no model scores"
+        ),
         "selection": (
             "explicit"
             if unseen_tool_ids is not None

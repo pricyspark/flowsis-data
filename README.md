@@ -1759,17 +1759,16 @@ updated environment installed. **Recommended development build:**
 
 ```shell
 python build_dataset.py \
-  --output-path exports/combined-sections \
+  --output-path exports/combined-unseen-tool-v3 \
   --label-fields tool_class \
-  --split-by sample \
+  --split-by tool-sample \
+  --unseen-tool-size 0.1 \
+  --capture-grouping sample \
   --include-videos \
   --min-video-frames 8 \
-  --video-sections 1 \
-  --split-gap 16 \
-  --min-interval-frames 8 \
-  --short-video-policy train \
-  --validation-size 0.15 \
-  --test-size 0.15 \
+  --video-sections 0 \
+  --validation-size 0.2 \
+  --test-size 0 \
   --clip-lengths 4 8 16 32 64 \
   --seed 42
 ```
@@ -1778,28 +1777,50 @@ Key settings and checks:
 
 - **Labels and stills:** `tool_class` gives broad labels such as "scissors".
   Still images are grouped by Sample ID; images without one are excluded.
-  The same physical tools may appear in multiple splits.
-- **Video intervals:** every contiguous accepted run of at least 8 frames is
-  eligible. `--video-sections 1` treats each run as one section and allocates
-  contiguous train/validation/test intervals within it, targeting 70%/15%/15%.
-  Split order is seeded, with 16 frames excluded between splits and at least
-  8 frames per interval. Runs too short for those intervals stay entirely in
-  training. Temporal clips cannot cross gaps or interval boundaries.
-- **Evaluation:** these video holdouts measure performance within familiar
-  recordings. For independent evaluation, set `--video-sections 0` and choose
-  `--split-by sample` (whole videos), `session`, or `tool`. Grouping and training
-  class coverage can make actual proportions differ from the targets.
-- **Report:** inspect `build_report.json` for actual split sizes, missing classes,
-  exclusions, short-run fallbacks, interval boundaries, and usable clip counts.
+  When renaming a tool class or name, update the corresponding entries in both
+  `image_object_manifest.csv` and `video_manifest.csv` before rebuilding.
+- **Original recordings:** every contiguous accepted run of at least 8 frames is
+  eligible. With `--video-sections 0`, all runs and converted clips belonging to
+  the same original recording stay in one split. For example, the two MP4s
+  `opening.frames-000001-000120.mp4` and `opening.frames-000122-000300.mp4`
+  under the same tool directory share a `source_video_id`. Each clip retains
+  its own Video ID and each accepted run retains its own sequence ID, so
+  temporal windows cannot cross annotation or conversion gaps. Existing video
+  manifests already contain the converted paths needed to reconstruct source
+  identities. Regenerate older image-style video snapshots to include their
+  source recording IDs.
+- **Validation and testing:** reserve complete recordings and still-image
+  samples for validation, with known physical tools represented in training.
+  `--unseen-tool-size 0.1` selects approximately 10% of eligible physical tools
+  (rounded up) using the build seed and training supervision coverage
+  constraints. Their connected capture groups are held out in `test_unseen`.
+  With `--test-size 0`, the export has `train`, `validation`, and `test_unseen`.
+  Validation targets 20% of the remaining capture groups after the tool
+  holdout. Candidate allocations prioritize video-class coverage in training
+  and positive class coverage in validation before balancing frame counts.
+  Whole-capture swaps improve coverage while preserving training supervision
+  for every known tool. Actual proportions and class coverage depend on the
+  eligible data and are reported for each build.
+- **Other evaluation modes:** use `--split-by sample --validation-size 0.15
+  --test-size 0.15` for ordinary `train`, `validation`, and `test` splits with
+  whole-recording holdouts. Choose `session` to also group capture sessions,
+  or `tool` for disjoint physical tools in all splits. Omit the unseen-tool
+  options for these modes. Use `--video-sections 1` with `--split-by sample` for
+  within-recording development experiments. See [unseen-tool evaluation](TOOL_SAMPLE_SPLITS.md)
+  for the additional known-tool test option and evaluation details.
+- **Report:** inspect `build_report.json` for actual split sizes, original recording
+  counts, missing classes, exclusions, short-run fallbacks, interval boundaries,
+  and usable clip counts.
   `--clip-lengths` and `--clip-strides` only configure those counts; training
   chooses its own clip geometry. The default report strides are 1, 2, and 3;
   an 8-frame clip at stride 3 needs 22 contiguous frames.
 
 Only accepted, reviewed assets are included. Positive still images require all
 instances to be suitable for base training and no ignore pixels; explicit
-accepted background images require an empty mask bundle. Video acceptance must
-agree between the manifest and review log, with assets matching their reviewed
-versions. Severe and fully occluded frames remain available for temporal training
+accepted background images require an empty mask bundle. Review IDs must refer
+to current image manifest entries. Video acceptance must agree between the
+manifest and review log, with assets matching their reviewed versions.
+Severe and fully occluded frames remain available for temporal training
 but are excluded from the base view. Broken accepted annotations or overlapping
 masks stop the build; overlap findings are written beside the output as
 `.mask-audit.json`.
@@ -1809,21 +1830,26 @@ They reference saved images, frames, and NPZ masks through relative paths; they 
 not copy assets or require original MP4s. Preserve the repository layout when
 moving an export, and use `flowsis.data.loaders.load_local_dataset(path)` to
 resolve paths in Python. Add `--force` to replace an existing output after a
-successful build. Keep the export and source annotations fixed for an experiment:
-rebuilding after review changes can change split assignments.
+successful build. Keep the export and source annotations fixed for an experiment.
+`split_assignments.json` records the image/frame assignments for that export.
+New builds recompute the assignments using the current eligible data, seed and
+split parameters, allowing proportions to adjust as annotations grow.
 
 Train both stages from this same export in the neighboring `flowsis` repository:
 
 ```shell
-flowsis-train-base --dataset-path ../flowsis-data/exports/combined-sections \
+flowsis-train-base --dataset-path ../flowsis-data/exports/combined-unseen-tool-v3 \
   --text-embeddings-dir path/to/embeddings --video-fraction 0.5
-flowsis-train-temporal --dataset-path ../flowsis-data/exports/combined-sections \
+flowsis-train-temporal --dataset-path ../flowsis-data/exports/combined-unseen-tool-v3 \
   --base-model outputs/base/best
 ```
 
 Generate text embeddings from the export's ordered class labels before base
 training. Both stages must respect the saved splits; temporal holdout frames
 must never enter base training or replay.
+Evaluate the held-out tools using `--split test_unseen`. The unseen-test scenes
+may include known tool companions, so filter target-level unseen-tool metrics
+to the selected IDs listed in the build report.
 
 For other options, use `python build_dataset.py --help` or see
 [build_dataset.py](build_dataset.py) and [dataset_video.py](dataset_video.py).

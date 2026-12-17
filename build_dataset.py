@@ -98,10 +98,10 @@ def build_rows(
         if line.strip():
             record = json.loads(line)
             decisions[record["key"]] = record["decision"]
-    image_ids = [image["Image ID"] for image in images]
-    if len(set(image_ids)) != len(image_ids):
+    image_ids = {image["Image ID"] for image in images}
+    if len(image_ids) != len(images):
         raise ValueError("Duplicate Image ID in image manifest.")
-    unknown = set(decisions) - set(image_ids)
+    unknown = decisions.keys() - image_ids
     if unknown:
         raise ValueError(f"Review log refers to unknown images: {sorted(unknown)}")
     by_image: dict[str, list[dict[str, str]]] = defaultdict(list)
@@ -118,7 +118,10 @@ def build_rows(
             skipped["not_accepted"] += 1
             continue
         sample_id = image["Sample ID"].strip()
-        if split_by == "sample" and not sample_id and not image.get("Video ID"):
+        video_id = image.get("Video ID", "")
+        source_id = image.get("Source Video ID") or video_id
+        sequence_id = image.get("Sequence ID") or video_id
+        if split_by == "sample" and not sample_id and not video_id:
             skipped["missing_sample_id"] += 1
             continue
         instances = by_image[image_id]
@@ -147,9 +150,10 @@ def build_rows(
                 raise ValueError(f"Image/mask dimensions disagree for {image_id}")
             rows.append(
                 ImageRecord(
-                    source_type="video" if image.get("Video ID") else "image",
-                    video_id=image.get("Video ID", ""),
-                    sequence_id=image.get("Sequence ID") or image.get("Video ID", ""),
+                    source_type="video" if video_id else "image",
+                    video_id=video_id,
+                    source_video_id=source_id,
+                    sequence_id=sequence_id,
                     timestamp_seconds=float(image.get("Timestamp Seconds") or -1),
                     mask_bundle_path=str(empty_path.resolve()),
                     base_eligible=True,
@@ -248,9 +252,10 @@ def build_rows(
             raise ValueError(f"Duplicate Tool ID within image: {image_id}")
         rows.append(
             ImageRecord(
-                source_type="video" if image.get("Video ID") else "image",
-                video_id=image.get("Video ID", ""),
-                sequence_id=image.get("Sequence ID") or image.get("Video ID", ""),
+                source_type="video" if video_id else "image",
+                video_id=video_id,
+                source_video_id=source_id,
+                sequence_id=sequence_id,
                 timestamp_seconds=float(image.get("Timestamp Seconds") or -1),
                 mask_bundle_path=str(path),
                 base_eligible=True,
@@ -312,7 +317,11 @@ def split_rows(
 
     seen: dict[tuple[str, str], int] = {}
     for index, row in enumerate(rows):
-        keys = [("sample", row["sample_id"]), ("video", row.get("video_id", ""))]
+        keys = [
+            ("sample", row["sample_id"]),
+            ("video", row.get("video_id", "")),
+            ("source_video", row.get("source_video_id", "")),
+        ]
         if split_by == "session":
             keys.append(("session", row["capture_session_id"]))
         if split_by == "tool":
@@ -481,6 +490,7 @@ def build_dataset(
                 row["sequence_id"],
                 {
                     "video_id": row["video_id"],
+                    "source_video_id": row["source_video_id"],
                     "start_frame": row["frame_index"],
                     "end_frame": row["frame_index"],
                     "frames": 0,
@@ -490,7 +500,6 @@ def build_dataset(
             run["frames"] += 1
     intervals = []
     tool_holdout = None
-    assignment_manifest = None
     if split_by == "tool-sample":
         from dataset_splits import split_tool_samples
 
@@ -503,7 +512,7 @@ def build_dataset(
             group_by=capture_grouping,
             unseen_tool_ids=unseen_tool_ids,
         )
-        assignment_manifest = tool_holdout.pop("assignments")
+        tool_holdout.pop("assignments")
     elif video_sections:
         # Within-video evaluation intentionally permits shared physical tools.
         stills = [row for row in rows if not row["video_id"]]
@@ -522,6 +531,9 @@ def build_dataset(
         assignments = still_assignments + video_assignments
     else:
         assignments = split_rows(rows, sizes, seed, split_by=split_by)
+    assignment_manifest = {
+        row["image_id"]: split for row, split in zip(rows, assignments, strict=True)
+    }
     for row in rows:
         row["image_path"] = Path(os.path.relpath(row["image_path"], output)).as_posix()
         if row["mask_bundle_path"]:
@@ -535,11 +547,12 @@ def build_dataset(
                 os.path.relpath(obj["mask_path"], output)
             ).as_posix()
     data = Dataset.from_list(rows, features=dataset_features(names))
-    export_splits = (
-        ("train", "validation", "test_known", "test_unseen")
-        if split_by == "tool-sample"
-        else tuple(split for split, size in sizes.items() if size > 0)
-    )
+    export_splits = [split for split, size in sizes.items() if size > 0]
+    if split_by == "tool-sample":
+        export_splits = [
+            "test_known" if split == "test" else split for split in export_splits
+        ]
+        export_splits.append("test_unseen")
     result = DatasetDict(
         {
             split: data.select(
@@ -564,6 +577,9 @@ def build_dataset(
             "images": len(subset),
             "still_images": sum(row["source_type"] == "image" for row in subset),
             "video_frames": sum(row["source_type"] == "video" for row in subset),
+            "source_videos": len(
+                {row["source_video_id"] for row in subset if row["source_video_id"]}
+            ),
             "base_eligible": sum(row["base_eligible"] for row in subset),
             "snippets": snippet_counts(list(subset), clip_lengths, clip_strides),
             "samples": len({row["sample_id"] for row in subset if row["sample_id"]}),
@@ -573,6 +589,20 @@ def build_dataset(
             "classes": dict(class_counts),
             "classes_absent": [name for name in names if name not in class_counts],
         }
+    split_grouping = ["Sample ID"]
+    if video_sections:
+        split_grouping.insert(0, "video section")
+    else:
+        if split_by == "tool":
+            split_grouping.insert(0, "physical Tool ID")
+        elif split_by == "tool-sample":
+            split_grouping.insert(0, "held-out Tool IDs")
+        if video_runs:
+            split_grouping.extend(["Video ID", "Source Video ID"])
+        if split_by == "session" or (
+            split_by == "tool-sample" and capture_grouping == "session"
+        ):
+            split_grouping.append("Capture Session ID")
     report = {
         "source": str(root),
         "seed": seed,
@@ -590,24 +620,7 @@ def build_dataset(
         "min_video_frames": min_video_frames,
         "include_videos": include_videos,
         "sampling": "Dynamic in trainer; no frame subsampling during export.",
-        "split_grouping": (
-            ["held-out Tool IDs", "Sample ID", "Video ID"]
-            + (["Capture Session ID"] if capture_grouping == "session" else [])
-            if tool_holdout is not None
-            else (
-                ["video section", "Sample ID"]
-                if video_sections
-                else (
-                    ["physical Tool ID", "Sample ID"]
-                    if split_by == "tool"
-                    else (
-                        ["Capture Session ID", "Sample ID", "Video ID"]
-                        if split_by == "session"
-                        else ["Sample ID"]
-                    )
-                )
-            )
-        ),
+        "split_grouping": split_grouping,
         "classes": names,
         "label_fields": list(label_fields),
         "split_policy": (
@@ -620,9 +633,7 @@ def build_dataset(
             )
         ),
         "physical_tool_holdout": tool_holdout,
-        "split_assignment_manifest": (
-            "split_assignments.json" if tool_holdout is not None else None
-        ),
+        "split_assignment_manifest": "split_assignments.json",
         "empty_splits": [split for split, subset in result.items() if not len(subset)],
         "classes_absent_from_train": [
             name for i, name in enumerate(names) if i not in train_labels
@@ -666,18 +677,17 @@ def build_dataset(
             + "\n"
         )
         (staged / "build_report.json").write_text(json.dumps(report, indent=2) + "\n")
-        if assignment_manifest is not None:
-            (staged / "split_assignments.json").write_text(
-                json.dumps(
-                    {
-                        "seed": seed,
-                        "tool_holdout": tool_holdout,
-                        "assignments": assignment_manifest,
-                    },
-                    indent=2,
-                )
-                + "\n"
+        (staged / "split_assignments.json").write_text(
+            json.dumps(
+                {
+                    "seed": seed,
+                    "tool_holdout": tool_holdout,
+                    "assignments": assignment_manifest,
+                },
+                indent=2,
             )
+            + "\n"
+        )
         if output.exists():
             if not force:
                 raise FileExistsError(f"Output appeared during the build: {output}")
@@ -726,7 +736,7 @@ def main() -> None:
         "--capture-grouping",
         choices=("sample", "session"),
         default="sample",
-        help="Second-stage grouping in tool-sample mode; always groups whole videos.",
+        help="Second-stage grouping in tool-sample mode; always groups whole original recordings.",
     )
     parser.add_argument(
         "--unseen-tool-ids",
@@ -751,7 +761,7 @@ def main() -> None:
         "--video-sections",
         type=int,
         default=0,
-        help="Split each accepted video run into N sections; 0 keeps whole videos grouped. Stills use sample grouping in section mode.",
+        help="Split each accepted video run into N sections; 0 keeps all clips from each original recording grouped. Stills use sample grouping in section mode.",
     )
     parser.add_argument(
         "--split-gap",

@@ -38,6 +38,7 @@ class ImageRecord(TypedDict):
     objects: list[ObjectRecord]
     source_type: str
     video_id: str
+    source_video_id: str
     sequence_id: str
     timestamp_seconds: float
     mask_bundle_path: str
@@ -68,6 +69,7 @@ def dataset_features(names: list[str]) -> Features:
         {
             "source_type": Value("string"),
             "video_id": Value("string"),
+            "source_video_id": Value("string"),
             "sequence_id": Value("string"),
             "timestamp_seconds": Value("float64"),
             "mask_bundle_path": Value("string"),

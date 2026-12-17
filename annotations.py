@@ -4,6 +4,7 @@ import csv
 import hashlib
 import json
 import os
+import re
 import tempfile
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
@@ -14,6 +15,7 @@ from pathlib import Path
 IMAGE_ID_FIELD = "Image ID"
 CAPTURE_SESSION_FIELD = "Capture Session ID"
 BACKGROUND_FOLDER = "background"
+CLIP_STEM = re.compile(r"(.+)\.frames-[0-9]{6,}-[0-9]{6,}", re.DOTALL)
 
 
 def is_background_image(filepath: str) -> bool:
@@ -104,6 +106,15 @@ def stable_media_id(kind: str, filepath: str) -> str:
     normalized = Path(filepath).as_posix()
     digest = hashlib.sha256(f"{kind}\0{normalized}".encode()).hexdigest()[:16]
     return f"{kind}-{digest}"
+
+
+def source_video_id(filepath: str) -> str:
+    """Identify the original recording from its converted video path."""
+    path = Path(filepath)
+    clip = CLIP_STEM.fullmatch(path.stem)
+    stem = clip[1] if clip else path.stem
+    path = path.with_name(f"{stem}.mp4")
+    return stable_media_id("source-video", path.as_posix())
 
 
 def load_taxonomy_aliases(path: str | Path | None) -> dict[str, str]:

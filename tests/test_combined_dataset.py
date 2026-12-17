@@ -9,8 +9,9 @@ import pytest
 from datasets import load_from_disk
 from PIL import Image
 
-from annotations import read_csv, write_csv
-from build_dataset import build_dataset, build_rows
+from annotations import read_csv, source_video_id, write_csv
+from build_dataset import build_dataset, build_rows, split_rows
+from dataset_splits import capture_groups
 from video_data import FRAME_FIELDS, VIDEO_FIELDS, VideoLog, file_hash, save_frame_mask
 from video_export import export_video_training
 from test_build_dataset import source  # Shared still-image fixture.
@@ -112,6 +113,7 @@ def test_combined_export_references_assets_and_all_runs(combined):
     report = json.loads((output / "build_report.json").read_text())
     assert report["video_runs"]["v0:run-2"] == {
         "video_id": "v0",
+        "source_video_id": source_video_id("videos/0.mp4"),
         "start_frame": 2,
         "end_frame": 81,
         "frames": 80,
@@ -119,6 +121,7 @@ def test_combined_export_references_assets_and_all_runs(combined):
     assert report["skipped"]["video_not_accepted"] == 18
     assert report["video_runs"]["v0:run-85"] == {
         "video_id": "v0",
+        "source_video_id": source_video_id("videos/0.mp4"),
         "start_frame": 85,
         "end_frame": 85,
         "frames": 1,
@@ -129,6 +132,46 @@ def test_combined_export_references_assets_and_all_runs(combined):
             f"{video_id}:run-2",
             f"{video_id}:run-85",
         }
+
+
+def test_converted_clips_share_source_without_merging_sequences(combined):
+    manifest = combined / "video_manifest.csv"
+    videos = read_csv(manifest)
+    for video, bounds in zip(videos, ("000001-000090", "000100-000189")):
+        video["Filepath"] = f"videos/42/recording.frames-{bounds}.mp4"
+    write_csv(manifest, videos, VIDEO_FIELDS)
+
+    output = combined / "whole-recordings"
+    result = build_dataset(
+        combined, output, split_by="sample", validation_size=0.5, test_size=0
+    )
+    video_splits = {
+        split for split, subset in result.items() if any(row["video_id"] for row in subset)
+    }
+    assert len(video_splits) == 1
+    video_rows = [row for subset in result.values() for row in subset if row["video_id"]]
+    source_id = source_video_id("videos/42/recording.mp4")
+    assert {row["source_video_id"] for row in video_rows} == {source_id}
+    assert {row["video_id"] for row in video_rows} == {"v0", "v1"}
+    assert len({row["sequence_id"] for row in video_rows}) == 4
+    assert source_id != source_video_id("videos/43/recording.mp4")
+
+    rows, _, _ = build_rows(combined, include_videos=True)
+    sizes = {"train": 0.5, "validation": 0.5}
+    for mode in ("sample", "session", "tool"):
+        assignments = split_rows(rows, sizes, 42, split_by=mode)
+        assert len({s for r, s in zip(rows, assignments) if r["video_id"]}) == 1
+    for grouping in ("sample", "session"):
+        groups = capture_groups(rows, grouping)
+        assert sum(any(rows[i]["video_id"] for i in group) for group in groups) == 1
+
+    report = json.loads((output / "build_report.json").read_text())
+    assert "Source Video ID" in report["split_grouping"]
+    assert sum(summary["source_videos"] for summary in report["splits"].values()) == 1
+    manifest = json.loads((output / "split_assignments.json").read_text())
+    assert manifest["assignments"] == {
+        row["image_id"]: split for split, subset in result.items() for row in subset
+    }
 
 
 def test_section_splits_preserve_intervals_and_report_gaps(combined):
@@ -213,10 +256,16 @@ def test_image_style_export_uses_all_runs_and_minimum(combined, minimum, expecte
     for row in exported:
         start = 85 if row["Frame Index"] == "85" else 2
         assert row["Sequence ID"] == f"{row['Video ID']}:run-{start}"
+        assert row["Source Video ID"] == source_video_id(
+            f"videos/{row['Video ID'][1:]}.mp4"
+        )
     # The snapshot also remains consumable by the local builder, retaining ordering.
     rows, _, _ = build_rows(output)
     assert len(rows) == expected
     assert {row["sequence_id"] for row in rows} == {row["Sequence ID"] for row in exported}
+    assert {row["source_video_id"] for row in rows} == {
+        row["Source Video ID"] for row in exported
+    }
     assert all(row["video_id"] and row["frame_index"] >= 2 for row in rows)
 
 

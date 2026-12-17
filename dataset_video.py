@@ -10,7 +10,7 @@ from typing import Literal
 
 import numpy as np
 
-from annotations import parse_bool, read_csv
+from annotations import parse_bool, read_csv, source_video_id
 from dataset_schema import ImageRecord, ObjectRecord
 from masks import load_mask_bundle, mask2xywh
 from video_data import VideoLog, accepted_frame_runs, resolve_path
@@ -41,6 +41,7 @@ def build_video_rows(
     skipped: Counter[str] = Counter()
     for video in videos:
         video_id = video["Video ID"]
+        source_id = source_video_id(video["Filepath"])
         number = video.get("Video Number")
         label = f"video {number}" if number else video["Filepath"]
         print(f"Validating accepted frame runs for {label}...", flush=True)
@@ -105,6 +106,7 @@ def build_video_rows(
                         capture_session_id=video["Capture Session ID"],
                         source_type="video",
                         video_id=video_id,
+                        source_video_id=source_id,
                         sequence_id=sequence_id,
                         timestamp_seconds=float(frame["Timestamp Seconds"]),
                         mask_bundle_path=str(mask_path),
