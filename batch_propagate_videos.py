@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from time import perf_counter
 
 import torch
 
@@ -22,10 +23,16 @@ from video_backend import Sam3VideoBackend
 from video_data import file_hash, resolve_path, select_videos
 
 
-def run_batch(args: argparse.Namespace) -> list[dict[str, object]]:
+def run_batch(
+    args: argparse.Namespace,
+    *,
+    numbers: tuple[int, ...] = (),
+    full_video: bool = False,
+    write_report: bool = True,
+) -> list[dict[str, object]]:
     if args.start_frame != 0 or args.end_frame is not None or args.auto_accept:
         raise ValueError(
-            "Batch mode uses the last anchor without accepting masks; "
+            "Batch mode uses saved anchors without accepting masks; "
             "omit --start-frame, --end-frame, and --auto-accept."
         )
     if args.chunk_size < 2 or args.context_frames < 0:
@@ -41,12 +48,20 @@ def run_batch(args: argparse.Namespace) -> list[dict[str, object]]:
     videos = read_csv(args.manifest)
     all_frames = read_csv(args.frame_manifest)
     selected = select_videos(args, videos)
+    if numbers:
+        selected = [(number, video) for number, video in selected if number in numbers]
+        missing = set(numbers) - {number for number, _ in selected}
+        if missing:
+            raise ValueError(
+                f"Required videos missing from selection: {sorted(missing)}"
+            )
     device = torch.device(
         args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     )
     report: list[dict[str, object]] = []
     report_path = root / "batch_propagation_report.json"
     for number, video in selected:
+        started = perf_counter()
         rows = sorted(
             (row for row in all_frames if row["Video ID"] == video["Video ID"]),
             key=lambda row: int(row["Frame Index"]),
@@ -57,7 +72,11 @@ def run_batch(args: argparse.Namespace) -> list[dict[str, object]]:
             "video_number": number,
             "filepath": video["Filepath"],
             "status": "skipped",
-            "message": "No unreviewed frames after the last anchor.",
+            "message": (
+                "No unreviewed frames to propagate."
+                if full_video
+                else "No unreviewed frames after the last anchor."
+            ),
         }
         backend = Sam3VideoBackend(args.model, device, args.threshold)
         reviewer = None
@@ -87,11 +106,12 @@ def run_batch(args: argparse.Namespace) -> list[dict[str, object]]:
                     raise ValueError(
                         f"Anchor at frame {anchor_index} is empty or has invalid dimensions."
                     )
-                pending = {
-                    index for index in range(anchor_index + 1, len(rows))
+                start = 0 if full_video else anchor_index + 1
+                targets = {
+                    index for index in range(start, len(rows))
                     if rows[index].get("Review Status") not in {"accepted", "rejected"}
-                }
-                if pending:
+                } - set(anchors)
+                if targets:
                     if (
                         file_hash(resolve_path(root, video["Filepath"]))
                         != video["Source SHA256"]
@@ -101,47 +121,56 @@ def run_batch(args: argparse.Namespace) -> list[dict[str, object]]:
                         )
                     reviewer = VideoReviewer(args, video, all_frames, backend)
                     print(
-                        f"Starting from saved anchor {anchor_index}; "
-                        "pending predictions after it will be regenerated.",
+                        f"Starting from saved anchor {anchor_index}.",
                         flush=True,
                     )
                     result.update(
                         status="processed",
-                        message=f"Propagated forwards from anchor {anchor_index}.",
+                        message=f"Propagated from anchor {anchor_index}.",
                     )
-                    while pending:
-                        first = min(pending)
-                        seed = first - 1
-                        seed_mask = (
-                            bundle.masks[0]
-                            if seed == anchor_index
-                            else reviewer.mask(seed)
-                        )
-                        if (
-                            rows[seed].get("Review Status") == "rejected"
-                            or not seed_mask.any()
-                        ):
-                            result.update(
-                                status="stopped",
-                                message=(
-                                    f"Frame {first} needs a nonempty preceding mask "
-                                    "to resume."
-                                ),
+                    for step, direction in ((1, "forward"), (-1, "backward")):
+                        pending = {
+                            index for index in targets
+                            if (index - anchor_index) * step > 0
+                        }
+                        while pending:
+                            first = min(pending) if step == 1 else max(pending)
+                            last = first
+                            while last + step in pending:
+                                last += step
+                            pending.difference_update(range(first, last + step, step))
+                            seed = first - step
+                            if seed == anchor_index:
+                                seed_mask = bundle.masks[0]
+                            elif seed in anchors:
+                                seed_mask = load_mask_bundle(
+                                    resolve_path(root, rows[seed]["Anchor Path"])
+                                ).masks[0]
+                            else:
+                                seed_mask = reviewer.mask(seed)
+                            if (
+                                rows[seed].get("Review Status") == "rejected"
+                                or not seed_mask.any()
+                            ):
+                                result.update(
+                                    status="stopped",
+                                    message=(
+                                        f"Frame {first} needs a nonempty mask at frame {seed}."
+                                    ),
+                                )
+                                if not full_video:
+                                    break
+                                continue
+                            reviewer.propagate(
+                                seed,
+                                min(seed, last),
+                                max(seed, last),
+                                direction,
+                                preserve_start=True,
+                                seed_mask=seed_mask,
+                                on_prediction=written.add,
+                                continue_after_loss=full_video,
                             )
-                            break
-                        last = first
-                        while last + 1 < len(rows) and last + 1 in pending:
-                            last += 1
-                        reviewer.propagate(
-                            seed,
-                            seed,
-                            last,
-                            "forward",
-                            preserve_start=True,
-                            seed_mask=seed_mask,
-                            on_prediction=written.add,
-                        )
-                        pending.difference_update(range(first, last + 1))
         except Exception as error:
             # A bad video, tracking loss, or CUDA OOM must not abandon the queue.
             result.update(
@@ -158,6 +187,17 @@ def run_batch(args: argparse.Namespace) -> list[dict[str, object]]:
         generated = written - before
         result["new_mask_frames"] = frame_ranges(generated)
         result["regenerated_mask_frames"] = frame_ranges(written & before)
+        result["unmasked_pending_frames"] = frame_ranges(
+            {
+                index
+                for index, row in enumerate(rows)
+                if not row.get("Mask Path")
+                and row.get("Review Status") not in {"accepted", "rejected"}
+            }
+        )
+        result["empty_predictions"] = sum(
+            rows[index]["Mask Index"] == "-1" for index in written
+        )
         if (
             make_previews
             and written
@@ -165,20 +205,27 @@ def run_batch(args: argparse.Namespace) -> list[dict[str, object]]:
             and anchor_index is not None
         ):
             try:
+                first = min(anchor_index, min(written))
+                last = max(anchor_index, max(written))
                 result["preview_directory"] = str(
-                    reviewer.preview(anchor_index, max(written)).resolve()
+                    reviewer.preview(first, last).resolve()
                 )
             except Exception as error:
                 result["preview_error"] = f"{type(error).__name__}: {error}"
         print(
             f"{result['status']}: {result['message']} "
             f"New masks: {result['new_mask_frames']}. "
-            f"Regenerated: {result['regenerated_mask_frames']}.",
+            f"Regenerated: {result['regenerated_mask_frames']}. "
+            f"Empty predictions: {result['empty_predictions']}. "
+            f"Still unmasked: {result['unmasked_pending_frames']}. "
+            f"Time: {(perf_counter() - started) / 60:.1f} min.",
             flush=True,
         )
         report.append(result)
-        atomic_write_text(report_path, json.dumps(report, indent=2))
-    print(f"\nBatch report: {report_path.resolve()}", flush=True)
+        if write_report:
+            atomic_write_text(report_path, json.dumps(report, indent=2))
+    if write_report:
+        print(f"\nBatch report: {report_path.resolve()}", flush=True)
     return report
 
 

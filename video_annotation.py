@@ -482,6 +482,7 @@ class VideoReviewer:
         preserve_start: bool = False,
         seed_mask: Mask | None = None,
         on_prediction: Callable[[int], None] | None = None,
+        continue_after_loss: bool = False,
     ) -> None:
         self.check_range(start, stop)
         if not start <= anchor_index <= stop or direction not in {
@@ -528,7 +529,8 @@ class VideoReviewer:
         for reverse in (
             [False, True] if direction == "both" else [direction == "backward"]
         ):
-            current, carry = anchor_index, seed
+            current = anchor_index
+            visible_index, visible_mask = anchor_index, seed
             terminal = target_start if reverse else target_stop
             while True:
                 first = (
@@ -543,12 +545,16 @@ class VideoReviewer:
                 )
                 window_start = max(0, first - self.args.context_frames)
                 window_stop = min(len(self.frames) - 1, last + self.args.context_frames)
-                images = [
-                    read_frame(self.root, row)
-                    for row in self.frames[window_start : window_stop + 1]
-                ]
+                indices = list(range(window_start, window_stop + 1))
+                # After a lost chunk, keep the last visible mask on its source image.
+                if visible_index < window_start:
+                    indices.insert(0, visible_index)
+                elif visible_index > window_stop:
+                    indices.append(visible_index)
+                positions = {index: local for local, index in enumerate(indices)}
+                images = [read_frame(self.root, self.frames[index]) for index in indices]
                 anchors = {}
-                for index in range(window_start, window_stop + 1):
+                for index in indices:
                     path = self.frames[index].get("Anchor Path")
                     if path and self.frames[index].get("Review Status") != "rejected":
                         bundle = load_mask_bundle(resolve_path(self.root, path))
@@ -556,24 +562,27 @@ class VideoReviewer:
                             raise ValueError(
                                 "Correction anchor has invalid mask dimensions."
                             )
-                        anchors[index - window_start] = bundle.masks[0]
-                anchors[current - window_start] = carry
+                        anchors[positions[index]] = bundle.masks[0]
+                anchors[positions[visible_index]] = visible_mask
                 next_index = first if reverse else last
                 seen = {current}
-                boundary = carry if next_index == current else None
                 for local_index, prediction in self.backend.track(
                     images,
                     anchors,
-                    current - window_start,
-                    next_index - window_start,
+                    positions[visible_index],
+                    positions[next_index],
                     reverse,
                 ):
-                    index = local_index + window_start
+                    if not 0 <= local_index < len(indices):
+                        raise ValueError(
+                            f"Tracker returned an invalid frame index: {local_index}."
+                        )
+                    index = indices[local_index]
                     if not first <= index <= last:
                         continue
                     seen.add(index)
-                    if index == next_index:
-                        boundary = prediction
+                    if (continue_after_loss or index == next_index) and prediction.any():
+                        visible_index, visible_mask = index, prediction
                     if index not in written:
                         self.save(
                             index,
@@ -597,11 +606,10 @@ class VideoReviewer:
                     )
                 if next_index == terminal:
                     break
-                if boundary is None or not boundary.any():
+                if visible_index != next_index and not continue_after_loss:
                     raise ValueError(
                         f"Tracking lost the tool at frame {next_index}. Add a correction there."
                     )
-                carry = boundary
                 current = next_index
         predicted = written - reused
         print(f"Propagation completed: frames {target_start}–{target_stop} ({direction}).")

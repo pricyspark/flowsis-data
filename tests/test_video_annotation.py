@@ -215,6 +215,11 @@ def test_batch_can_start_from_nonzero_anchor_without_frame_zero_mask(
     saved = read_csv("video_frame_manifest.csv")
     assert not saved[0]["Mask Path"] and not saved[1]["Mask Path"]
     assert saved[3]["Mask Path"]
+    (result,) = batch_propagate_videos.run_batch(
+        parse(monkeypatch, "videos", "--device", "cpu"), full_video=True
+    )
+    assert result["new_mask_frames"] == "0–1"
+    assert result["unmasked_pending_frames"] == "none"
 
 
 @pytest.mark.parametrize("failure", ["loss", "error"])
@@ -287,6 +292,44 @@ def test_batch_skips_video_without_any_anchor(tmp_path, monkeypatch):
     assert "No saved anchor" in report[0]["message"]
     assert not backend.calls
     assert Path("video_frame_manifest.csv").read_bytes() == original
+
+
+def test_batch_can_continue_past_empty_chunks(tmp_path, monkeypatch):
+    video, frames = prepared(tmp_path, monkeypatch, tuple(range(7)))
+    seed_frame(tmp_path, video, frames, 0, "accepted")
+
+    class RecoveringTracker(Tracker):
+        def track(self, images, anchors, start, stop, reverse):
+            # Frames get progressively brighter in the source video. Frame 1
+            # stays visible, frames 2–4 are lost, and frame 5 recovers.
+            self.calls.append(images[start].getpixel((0, 0))[0])
+            assert anchors[start].any()
+            for index in range(start, stop + 1):
+                brightness = images[index].getpixel((0, 0))[0]
+                visible = brightness < 45 or brightness > 135
+                yield index, mask() if visible else np.zeros_like(mask())
+
+    backend = RecoveringTracker()
+    monkeypatch.setattr(
+        batch_propagate_videos, "Sam3VideoBackend", lambda *args: backend
+    )
+    args = parse(
+        monkeypatch, "videos", "--device", "cpu", "--chunk-size", "3",
+        "--context-frames", "0",
+    )
+    (result,) = batch_propagate_videos.run_batch(
+        args, numbers=(1,), full_video=True, write_report=False
+    )
+    assert backend.calls[1] == backend.calls[2]
+    assert 20 < backend.calls[1] < 40
+    assert result["status"] == "processed"
+    assert result["unmasked_pending_frames"] == "none"
+    assert result["empty_predictions"] == 3
+    saved = read_csv("video_frame_manifest.csv")
+    assert saved[0] == frames[0]
+    assert all(row["Review Status"] == "pending" for row in saved[1:])
+    assert saved[-1]["Mask Index"] == "0"
+    assert not Path("batch_propagation_report.json").exists()
 
 
 def test_batch_numeric_selection_processes_only_selected_video(tmp_path, monkeypatch):
