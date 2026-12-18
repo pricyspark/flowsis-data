@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import colorsys
 import math
+import threading
 from collections.abc import Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -29,8 +31,32 @@ class ToolPreview:
     candidate_index: int | None = None
     edit_note: str = ""
     disputed: NDArray[np.bool_] | None = None
-    locked: bool = False
-    candidates: tuple[int, ...] = ()
+
+
+def read_review_command(prompt: str) -> str:
+    """Keep the preview responsive while waiting for terminal input."""
+    import matplotlib.pyplot as plt
+
+    if not plt.get_fignums():
+        return input(prompt)
+    figure = plt.gcf()
+    if figure.canvas.required_interactive_framework is None:
+        return input(prompt)
+
+    result: Future[str] = Future()
+
+    def read() -> None:
+        try:
+            result.set_result(input(prompt))
+        except (EOFError, KeyboardInterrupt):
+            result.set_result("q")
+        except BaseException as error:
+            result.set_exception(error)
+
+    threading.Thread(target=read, daemon=True).start()
+    while not result.done() and plt.fignum_exists(figure.number):
+        figure.canvas.start_event_loop(0.05)
+    return result.result()
 
 
 def candidate_color(index: int) -> tuple[float, float, float]:
@@ -470,3 +496,58 @@ def collect_clicks(
     figure.canvas.mpl_connect("key_press_event", key)
     plt.show(block=True)
     return points if accepted else None
+
+
+def select_region(
+    image: Image.Image, title: str = "Select region"
+) -> tuple[int, int, int, int] | None:
+    """Draw or adjust a rectangular region in original image coordinates."""
+    import gc
+    import matplotlib.pyplot as plt
+    from matplotlib.backend_bases import MouseButton
+    from matplotlib.widgets import RectangleSelector
+
+    plt.close("all")
+    gc.collect()
+    figure, axis = plt.subplots(figsize=(9, 8))
+    axis.imshow(image)
+    axis.set_title(f"{title}\nDrag a rectangle. Enter: select. Esc: cancel.")
+    accepted = False
+    drawn = False
+
+    def selected(press: MouseEvent, release: MouseEvent) -> None:
+        nonlocal drawn
+        drawn = True
+
+    selector = RectangleSelector(
+        axis,
+        selected,
+        button=[MouseButton.LEFT],
+        interactive=True,
+        minspanx=1,
+        minspany=1,
+    )
+
+    def key(event: KeyEvent) -> None:
+        nonlocal accepted
+        if event.key in {"enter", "escape"}:
+            accepted = event.key == "enter" and drawn
+            plt.close(figure)
+
+    connection = figure.canvas.mpl_connect("key_press_event", key)
+    try:
+        plt.show(block=True)
+        if not accepted:
+            return None
+        left, right, top, bottom = selector.extents
+        box = (
+            max(0, math.floor(left)),
+            max(0, math.floor(top)),
+            min(image.width, math.ceil(right)),
+            min(image.height, math.ceil(bottom)),
+        )
+        return box if box[0] < box[2] and box[1] < box[3] else None
+    finally:
+        selector.disconnect_events()
+        figure.canvas.mpl_disconnect(connection)
+        plt.close(figure)

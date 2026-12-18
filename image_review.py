@@ -5,6 +5,7 @@ from __future__ import annotations
 import shlex
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
@@ -16,11 +17,15 @@ from annotations import (
     stable_media_id,
     validate_instance_metadata,
 )
-from image_ui import ToolPreview
+from image_ui import ToolPreview, read_review_command
 from image_review_state import ReviewHistory, ReviewState, decode_state, encode_state
 from mask_cleanup import clean_mask, parse_cleanup
 from masks import mask_overlap
 from image_local_edit import apply_local_edit, ensure_editable, find_tool
+from image_refinement import predict_in_crop
+
+if TYPE_CHECKING:
+    from image_review_files import SavedImageReview
 
 
 @dataclass(frozen=True)
@@ -30,6 +35,26 @@ class Candidate:
     prompt: str
     identity: str
     visibility: str = "clear"
+    generator_prompt: str | None = None
+
+
+def legacy_text_prompt(prompt: str) -> str | None:
+    """Recover text prompts from review records created before prompt provenance."""
+    if not prompt or prompt.startswith((
+        "SAM3", "candidate", "manually", "local", "split", "box prompt",
+        "correct visible", "add visible",
+    )):
+        return None
+    return prompt
+
+
+def strongest_generator_prompt(candidates: Sequence[Candidate]) -> str | None:
+    strongest = max(
+        (candidate for candidate in candidates if candidate.generator_prompt),
+        key=lambda candidate: candidate.score,
+        default=None,
+    )
+    return strongest.generator_prompt if strongest is not None else None
 
 
 @dataclass
@@ -79,20 +104,27 @@ def review_image_instances(
         | None
     ) = None,
     history: ReviewHistory | None = None,
-    read_command: Callable[[str], str] | None = None,
-    report: Callable[[str], None] | None = None,
     box_spatial: (
         Callable[[tuple[float, float, float, float]], Candidate] | None
     ) = None,
+    collect_box: (
+        Callable[[Image.Image, str], tuple[int, int, int, int] | None] | None
+    ) = None,
+    predict_crop: Callable[[Image.Image, str], list[Candidate]] | None = None,
     inspect_order: (
         Callable[[Image.Image, Sequence[ToolPreview], str], None] | None
     ) = None,
+    saved_review: SavedImageReview | None = None,
 ) -> ImageReview:
     import matplotlib.pyplot as plt
 
     history = history or ReviewHistory()
     state = history.current or ReviewState(
-        list(candidates), [dict(row) for row in instances], shape=(image.height, image.width)
+        [
+            replace(candidate, generator_prompt=candidate.generator_prompt or legacy_text_prompt(candidate.prompt))
+            for candidate in candidates
+        ],
+        [dict(row) for row in instances], shape=(image.height, image.width),
     )
     if state.shape != (image.height, image.width):
         raise ValueError("Saved review dimensions do not match the image.")
@@ -101,6 +133,7 @@ def review_image_instances(
     inspect_pending = False
     command_text = ""
     blank = np.zeros((image.height, image.width), dtype=np.bool_)
+    file_mode = saved_review is not None
 
     def assigned_candidate(
         row: dict[str, str],
@@ -111,19 +144,25 @@ def review_image_instances(
     ) -> Candidate:
         current = review_state or state
         identity = row["Instance ID"]
-        if not original and apply_order and identity in current.ordered:
-            return current.ordered[identity]
-        if not original and identity in current.cleaned:
-            return replace(
-                current.cleaned[identity], visibility=current.states.get(identity, "clear")
-            )
-        if not original and identity in current.refinements:
-            return replace(
-                current.refinements[identity], visibility=current.states.get(identity, "clear")
-            )
         fragments = [
             current.candidates[index] for index in current.assignments.get(identity, [])
         ]
+        generator = strongest_generator_prompt(fragments)
+        if not original and identity in current.refinements:
+            generator = current.refinements[identity].generator_prompt or generator
+        if not original and apply_order and identity in current.ordered:
+            part = current.ordered[identity]
+            return replace(part, generator_prompt=part.generator_prompt or generator)
+        if not original and identity in current.cleaned:
+            return replace(
+                current.cleaned[identity], visibility=current.states.get(identity, "clear"),
+                generator_prompt=current.cleaned[identity].generator_prompt or generator,
+            )
+        if not original and identity in current.refinements:
+            return replace(
+                current.refinements[identity], visibility=current.states.get(identity, "clear"),
+                generator_prompt=generator,
+            )
         mask = (
             np.logical_or.reduce([part.mask for part in fragments])
             if fragments
@@ -135,6 +174,7 @@ def review_image_instances(
             row["Tool Class"],
             identity,
             current.states.get(identity, "clear"),
+            generator,
         )
 
     def indices(text: str) -> list[int]:
@@ -147,6 +187,38 @@ def review_image_instances(
                 f"Candidates {missing} have been removed; select active candidates."
             )
         return values
+
+    def assign_candidates(row: dict[str, str], values: list[int]) -> None:
+        identity = row["Instance ID"]
+        ensure_editable(state, row)
+        if any(not state.candidates[index].mask.any() for index in values):
+            raise ValueError("Cannot assign an empty mask as visible.")
+        if any(
+            set(values) & set(assigned)
+            for owner, assigned in state.assignments.items()
+            if owner != identity
+        ):
+            raise ValueError("Clear the other tool's assignment before reusing a candidate.")
+        state.before_edits.pop(identity, None)
+        state.assignments[identity] = values
+        state.active_prompts.pop(identity, None)
+        state.cleaned.pop(identity, None)
+        state.refinements.pop(identity, None)
+        state.excluded.difference_update(values)
+        state.ignored.difference_update(values)
+        if state.states.get(identity) not in {"clear", "partial", "severe"}:
+            state.states[identity] = "clear"
+
+    def append_candidates(parts: Sequence[Candidate], *, generated: bool = False) -> list[int]:
+        start = len(state.candidates)
+        state.candidates.extend(
+            replace(part, identity=f"candidate-{start + index}")
+            for index, part in enumerate(parts)
+        )
+        added = list(range(start, len(state.candidates)))
+        if generated:
+            state.generated.update(added)
+        return added
 
     def reconcile_ownership(previous: ReviewState) -> None:
         """Keep existing pixel decisions where the claimant masks did not change."""
@@ -192,6 +264,7 @@ def review_image_instances(
                         "index": index,
                         "candidate_id": state.candidates[index].identity,
                         "prompt": state.candidates[index].prompt,
+                        "generator_prompt": state.candidates[index].generator_prompt,
                         "score": state.candidates[index].score,
                     }
                     for index in values
@@ -205,10 +278,22 @@ def review_image_instances(
             cleaned=sorted(state.cleaned),
             depth_order_tool_ids=list(state.depth_order),
             refinements={
-                identity: {"prompt": candidate.prompt, "score": candidate.score}
+                identity: {
+                    "prompt": candidate.prompt, "score": candidate.score,
+                    "generator_prompt": candidate.generator_prompt,
+                }
                 for identity, candidate in state.refinements.items()
             },
         )
+
+    def save_preview(decision: str = "in_progress") -> None:
+        if saved_review is not None:
+            saved_review.save(
+                state,
+                [assigned_candidate(row) for row in state.instances],
+                command=command_text,
+                decision=decision,
+            )
 
     while True:
         raw_selected = [assigned_candidate(row, apply_order=False) for row in state.instances]
@@ -241,36 +326,37 @@ def review_image_instances(
                 owner = "excluded"
             labels.append(replace(candidate, prompt=f"{candidate.prompt} [{owner}]"))
         previews = []
-        for row, source in zip(state.instances, raw_selected, strict=True):
-            identity = row["Instance ID"]
-            original = None
-            edit_note = ""
-            if identity in state.ordered:
-                original = source.mask
-                edit_note = "Ordered mask — order reset to undo"
-            elif identity in state.before_edits:
-                original = state.before_edits[identity].mask
-                edit_note = "Local edit — undo to restore"
-            elif identity in state.refinements or identity in state.cleaned:
-                original = assigned_candidate(row, original=True).mask
-                if identity in state.cleaned:
-                    edit_note = f"Cleaned mask — unclean {row['Tool ID']} to undo"
-            previews.append(
-                ToolPreview(
-                    row["Tool ID"],
-                    canonical_tool_label(row["Tool Name"], row["Tool Class"], {}),
-                    assigned_candidate(row).mask,
-                    original,
-                    edit_note=edit_note,
-                    locked=identity in state.locked,
-                    candidates=tuple(state.assignments.get(identity, [])),
-                    candidate_index=(
-                        state.assignments[identity][0] if state.assignments.get(identity) else None
-                    ),
-                    disputed=source.mask & overlap if overlap_pixels else None,
+        if not file_mode:
+            for row, source in zip(state.instances, raw_selected, strict=True):
+                identity = row["Instance ID"]
+                original = None
+                edit_note = ""
+                if identity in state.ordered:
+                    original = source.mask
+                    edit_note = "Ordered mask — order reset to undo"
+                elif identity in state.before_edits:
+                    original = state.before_edits[identity].mask
+                    edit_note = "Local edit — undo to restore"
+                elif identity in state.refinements or identity in state.cleaned:
+                    original = assigned_candidate(row, original=True).mask
+                    if identity in state.cleaned:
+                        edit_note = f"Cleaned mask — unclean {row['Tool ID']} to undo"
+                previews.append(
+                    ToolPreview(
+                        row["Tool ID"],
+                        canonical_tool_label(row["Tool Name"], row["Tool Class"], {}),
+                        assigned_candidate(row).mask,
+                        original,
+                        edit_note=edit_note,
+                        candidate_index=(
+                            state.assignments[identity][0] if state.assignments.get(identity) else None
+                        ),
+                        disputed=source.mask & overlap if overlap_pixels else None,
+                    )
                 )
-            )
-        if show_tools is None:
+        if file_mode:
+            save_preview()
+        elif show_tools is None:
             if state.ordered:
                 show(
                     image,
@@ -284,14 +370,28 @@ def review_image_instances(
                 show(image, labels, key)
         else:
             show_tools(image, labels, key, previews)
-        if inspect_pending and inspect_order is not None:
+        if inspect_pending and inspect_order is not None and not file_mode:
             inspect_order(image, previews, key)
             record("inspect_order")
         inspect_pending = False
-        if state.depth_order:
+        detailed_status = not file_mode or command_text in {"", "status"}
+        if file_mode and not detailed_status:
+            assignments = " | ".join(
+                f"{row['Tool ID']}: {state.assignments.get(row['Instance ID']) or state.states.get(row['Instance ID'], 'unresolved')}"
+                for row in state.instances
+            )
+            unresolved = mask_overlap(np.stack([assigned_candidate(row).mask for row in state.instances]))
+            overlap_note = f" | overlap: {int(np.count_nonzero(unresolved))} px" if unresolved.any() else ""
+            print(f"Candidates: {len(state.candidates) - len(state.removed)} | {assignments}{overlap_note}")
+        elif state.depth_order:
+            inspection_hint = (
+                "Inspect overview.png and the earlier saved revisions, then 'a' to accept."
+                if file_mode else
+                "Inspect the close-ups, then 'a' to accept; 'inspect' reopens them."
+            )
             print(
                 f"Front-to-back order: {' > '.join(state.depth_order)}. "
-                "Inspect the close-ups, then 'a' to accept; 'inspect' reopens them; 'order reset' undoes ordering."
+                f"{inspection_hint} 'order reset' undoes ordering."
             )
         elif overlap_pixels:
             unresolved = mask_overlap(
@@ -302,91 +402,136 @@ def review_image_instances(
                 "Correct boundaries or use 'order TOOL_ID ...' from front to back. "
                 "Use 'order impossible' to reject an arrangement without a consistent order."
             )
-        print(
-            f"Mask candidates: {len(state.candidates) - len(state.removed)} active (numbers match the preview)"
-        )
-        for index, candidate in enumerate(labels):
-            if index in state.removed:
-                continue
-            print(f"  {index}: {candidate.prompt} | score {candidate.score:.2f}")
-        if len(state.removed) == len(state.candidates):
-            prompt = state.instances[0]["Tool Class"]
-            reason = (
-                "All candidates were removed."
-                if state.removed
-                else "No masks were predicted."
-            )
+        if detailed_status:
             print(
-                f"{reason} Try 'p {prompt}' or a more specific prompt. "
-                "Do not accept an empty annotation for a visible tool."
+                f"Mask candidates: {len(state.candidates) - len(state.removed)} active (numbers match the preview)"
             )
-        print("Declared tools (use Tool ID in commands):")
-        for row in state.instances:
-            identity = row["Instance ID"]
-            print(
-                f"  tool {row['Tool ID']} | {canonical_tool_label(row['Tool Name'], row['Tool Class'], {})} | "
-                f"confidence {row['Confidence']} | "
-                f"{state.states.get(identity, 'unresolved')} | masks {state.assignments.get(identity, [])}"
-                + (
-                    " | refined (restore TOOL_ID to undo)"
-                    if identity in state.refinements
+            for index, candidate in enumerate(labels):
+                if index in state.removed:
+                    continue
+                source = state.candidates[index]
+                generator_note = (
+                    f" | generator: {source.generator_prompt}"
+                    if source.generator_prompt and source.generator_prompt != source.prompt
                     else ""
                 )
-                + (
-                    " | cleaned (unclean TOOL_ID to undo)"
-                    if identity in state.cleaned
-                    else ""
+                print(f"  {index}: {candidate.prompt} | score {candidate.score:.2f}{generator_note}")
+            if len(state.removed) == len(state.candidates):
+                prompt = state.instances[0]["Tool Class"]
+                reason = (
+                    "All candidates were removed."
+                    if state.removed
+                    else "No masks were predicted."
                 )
+                print(
+                    f"{reason} Try 'p {prompt}' or a more specific prompt. "
+                    "Do not accept an empty annotation for a visible tool."
+                )
+            print("Declared tools (use Tool ID in commands):")
+            for row in state.instances:
+                identity = row["Instance ID"]
+                print(
+                    f"  tool {row['Tool ID']} | {canonical_tool_label(row['Tool Name'], row['Tool Class'], {})} | "
+                    f"confidence {row['Confidence']} | "
+                    f"{state.states.get(identity, 'unresolved')} | masks {state.assignments.get(identity, [])}"
+                    + (
+                        " | refined (restore TOOL_ID to undo)"
+                        if identity in state.refinements
+                        else ""
+                    )
+                    + (
+                        " | cleaned (unclean TOOL_ID to undo)"
+                        if identity in state.cleaned
+                        else ""
+                    )
+                )
+            for row in state.instances:
+                saved = [
+                    f"{index} ({len(prompt.points)} clicks)"
+                    for index, prompt in sorted(state.click_prompts.items())
+                    if prompt.instance_id == row["Instance ID"]
+                ]
+                if saved:
+                    current = state.active_prompts.get(row["Instance ID"])
+                    active_label = current.candidate_index if current is not None else None
+                    print(
+                        f"  tool {row['Tool ID']} click prompts: {', '.join(saved)}; active: {active_label}"
+                    )
+            if len(state.instances) == 1 and state.candidates:
+                identity = state.instances[0]["Instance ID"]
+                available = [
+                    index
+                    for index, candidate in enumerate(state.candidates)
+                    if candidate.mask.any()
+                    and index not in state.excluded
+                    and index not in state.ignored
+                ]
+                if available and identity not in state.assignments and identity not in state.states:
+                    tool_id = state.instances[0]["Tool ID"]
+                    assignment = f"{available[0]} {tool_id}" if file_mode else f"{tool_id} {available[0]}"
+                    print(
+                        f"If candidate {available[0]} covers this tool, enter "
+                        f"'g {assignment}', then 'a'. "
+                        "Group multiple pieces with comma-separated candidate numbers."
+                    )
+        if file_mode and not command_text:
+            print("Commands: p, g, click, box, refine, merge, subtract, a, undo, status, help, q.")
+        if file_mode and command_text == "help":
+            print(
+                "g INDEX TOOL_ID=assign; merge 0,2=combine candidates; "
+                "subtract BASE_INDEX 1,2=subtract candidate masks; "
+                "click=create candidate; box [TEXT]=create crop candidates; "
+                "refine candidate INDEX [TEXT]=new refined candidate; "
+                "refine TOOL_ID [TEXT]|all=refine assigned masks; a=accept; "
+                "p TEXT=add predictions; u TOOL_ID=clear; v TOOL_ID STATE=visibility; "
+                "undo/redo; status; s=skip; r=reject; q=quit; "
+                "help all=other commands"
             )
-        for row in state.instances:
-            saved = [
-                f"{index} ({len(prompt.points)} clicks)"
-                for index, prompt in sorted(state.click_prompts.items())
-                if prompt.instance_id == row["Instance ID"]
-            ]
-            if saved:
-                current = state.active_prompts.get(row["Instance ID"])
-                active_label = current.candidate_index if current is not None else None
-                print(
-                    f"  tool {row['Tool ID']} click prompts: {', '.join(saved)}; active: {active_label}"
-                )
-        if len(state.instances) == 1 and state.candidates:
-            identity = state.instances[0]["Instance ID"]
-            available = [
-                index
-                for index, candidate in enumerate(state.candidates)
-                if candidate.mask.any()
-                and index not in state.excluded
-                and index not in state.ignored
-            ]
-            if available and identity not in state.assignments and identity not in state.states:
-                print(
-                    f"If candidate {available[0]} covers this tool, enter "
-                    f"'g {state.instances[0]['Tool ID']} {available[0]}', then 'a'. "
-                    "Group multiple pieces with comma-separated candidate numbers."
-                )
-        print(
-            "g TOOL_ID 0,2=assign/group; u TOOL_ID=clear; "
-            "v TOOL_ID clear|partial|severe|occluded|absent; "
-            "click TOOL_ID [new|INDEX|reset]=revise/new SAM3 points; polygon TOOL_ID=SAM3 polygon prompt; "
-            "draw TOOL_ID=trace/edit a mask; subtract TOOL_ID BASE_INDEX OTHER_TOOL_IDS=derive remainder; "
-            "clean TOOL_ID [OP SIZE]=optional cleanup; unclean TOOL_ID=undo cleanup; "
-            "refine TOOL_ID [TEXT]|all=crop refinement; restore TOOL_ID|all=original mask; "
-            "order TOOL_ID ...=front-to-back overlap resolution; order reset=undo; order impossible=reject arrangement; "
-            "inspect=reopen ordered overlap close-ups; "
-            "remove 0,2=discard candidates; x 0,2=exclude; i 0,2=ignore; p TEXT=add predictions; "
-            'n TOOL_ID "CLASS" "NAME" CONFIDENCE=declare extra tool; '
-            "correct/add TOOL_ID x,y,label ...; box TOOL_ID L T R B; "
-            "paint TOOL_ID add|erase x,y ...; brush TOOL_ID add|erase R x,y ...; "
-            "own TOOL_ID X Y=resolve crossing; split FROM TO x,y ...; "
-            "lock/unlock TOOL_ID; discard [confirm]; undo / redo; reset=restart current image (undoable); "
-            "a=accept; e=all absent; s=skip; r=reject; q=quit"
-        )
-        response = (read_command or input)("review> ").strip()
-        if read_command is None:
+        if not file_mode or command_text == "help all":
+            assignment_help = (
+                "g INDEX TOOL_ID=assign/group; merge 0,2=combine; "
+                "subtract BASE_INDEX 1,2=derive remainder; "
+                if file_mode else
+                "g TOOL_ID 0,2=assign/group; "
+                "subtract TOOL_ID BASE_INDEX OTHER_TOOL_IDS=derive remainder; "
+            )
+            spatial_help = (
+                "click=create candidate; box [TEXT]=spatial or crop text candidate; "
+                if file_mode else
+                "click TOOL_ID [new|INDEX|reset]=revise/new SAM3 points; "
+                "box TOOL_ID [TEXT]=text prompt in a drawn crop; box TOOL_ID L T R B=spatial box prompt; "
+            )
+            print(
+                assignment_help
+                + "u TOOL_ID=clear; "
+                "v TOOL_ID clear|partial|severe|occluded|absent; "
+                + spatial_help
+                + "polygon TOOL_ID=SAM3 polygon prompt; "
+                "draw TOOL_ID=trace/edit a mask; "
+                "clean TOOL_ID [OP SIZE]=optional cleanup; unclean TOOL_ID=undo cleanup; "
+                "refine candidate INDEX [TEXT]=new refined candidate; "
+                "refine TOOL_ID [TEXT]|all=crop refinement; restore TOOL_ID|all=original mask; "
+                "order TOOL_ID ...=front-to-back overlap resolution; order reset=undo; order impossible=reject arrangement; "
+                "inspect=inspect ordered masks; "
+                "remove 0,2=discard candidates; x 0,2=exclude; i 0,2=ignore; p TEXT=add predictions; "
+                'n TOOL_ID "CLASS" "NAME" CONFIDENCE=declare extra tool; '
+                "correct/add TOOL_ID x,y,label ...; "
+                "paint TOOL_ID add|erase x,y ...; brush TOOL_ID add|erase R x,y ...; "
+                "own TOOL_ID X Y=resolve crossing; split FROM TO x,y ...; "
+                "lock/unlock TOOL_ID; discard [confirm]; undo / redo; reset=restart current image (undoable); "
+                "a=accept; e=all absent; s=skip; r=reject; q=quit"
+            )
+        print()
+        response = read_review_command("review> ").strip()
+        if not file_mode:
             plt.close("all")
         command, _, argument = response.partition(" ")
         command_text = response
+        if file_mode and (
+            command == "help" and argument in {"", "all"}
+            or command == "status" and not argument
+        ):
+            continue
         before = encode_state(state)
         try:
             if command in {"undo", "redo"}:
@@ -412,7 +557,137 @@ def review_image_instances(
                     state.locked.discard(identity)
                 record(command)
                 continue
+            if file_mode and command == "click":
+                if argument:
+                    raise ValueError("Use click to create a new candidate.")
+                if collect_points is None or spatial is None:
+                    raise ValueError("SAM3 point prompting is unavailable.")
+                points = collect_points(image, blank, [], "New mask candidate")
+                if points is None:
+                    continue
+                prediction = spatial(points, None)
+                if prediction.mask.shape != blank.shape or prediction.mask.dtype != np.bool_:
+                    raise ValueError("SAM3 must return a boolean full-image mask.")
+                if not prediction.mask.any():
+                    raise ValueError("SAM3 returned an empty mask.")
+                (index,) = append_candidates(
+                    [replace(prediction, generator_prompt=None)], generated=True
+                )
+                state.click_prompts[index] = ClickPrompt("", list(points), candidate_index=index)
+                log(key, "in_progress", action="click_candidate", candidate_index=index, points=points)
+                record("click_candidate")
+                print(f"Candidate {index}: {prediction.prompt} | score {prediction.score:.2f}")
+                continue
+            if file_mode and command == "box":
+                prompt = argument.strip()
+                if collect_box is None or (predict_crop if prompt else box_spatial) is None:
+                    raise ValueError("Box prompting is unavailable.")
+                box = collect_box(image, f"Crop prompt: {prompt}" if prompt else "SAM3 box prompt")
+                if box is None:
+                    continue
+                left, top, right, bottom = box
+                if not (0 <= left < right <= image.width and 0 <= top < bottom <= image.height):
+                    raise ValueError("Choose a nonempty rectangle inside the image.")
+                if prompt:
+                    assert predict_crop is not None
+                    box_candidates = [
+                        replace(part, generator_prompt=part.generator_prompt or prompt)
+                        for part in predict_in_crop(image, box, prompt, predict_crop)
+                    ]
+                else:
+                    assert box_spatial is not None
+                    prediction = box_spatial(box)
+                    if prediction.mask.shape != blank.shape or prediction.mask.dtype != np.bool_:
+                        raise ValueError("SAM3 must return a boolean full-image mask.")
+                    box_candidates = [replace(prediction, generator_prompt=None)] if prediction.mask.any() else []
+                added = append_candidates(box_candidates, generated=True)
+                log(
+                    key, "in_progress", action="box_candidate", prompt=prompt or None,
+                    bounds=box, candidate_indices=added,
+                )
+                record("box_candidate")
+                print(f"Created candidates {added}." if added else "No masks returned.")
+                continue
+            if command == "refine" and argument.split(maxsplit=1)[:1] == ["candidate"]:
+                _, _, rest = argument.partition(" ")
+                index_text, _, override = rest.partition(" ")
+                if not index_text:
+                    raise ValueError("Use refine candidate INDEX [TEXT].")
+                values = indices(index_text)
+                if len(values) != 1:
+                    raise ValueError("Refine one candidate at a time.")
+                index = values[0]
+                source_candidate = state.candidates[index]
+                if not source_candidate.mask.any():
+                    raise ValueError("Choose a nonempty candidate.")
+                if refine is None:
+                    raise ValueError("Crop refinement is unavailable.")
+                prompt = override.strip() or source_candidate.generator_prompt
+                if not prompt:
+                    owner = next((
+                        row for row in state.instances
+                        if index in state.assignments.get(row["Instance ID"], [])
+                    ), None)
+                    if owner is None:
+                        raise ValueError(f"Candidate {index} has no generator prompt. Use refine candidate {index} TEXT.")
+                    prompt = canonical_tool_label(owner["Tool Name"], owner["Tool Class"], {})
+                replacement, message = refine(source_candidate, prompt)
+                added = []
+                if replacement is not None:
+                    if replacement.mask.shape != blank.shape or replacement.mask.dtype != np.bool_ or not replacement.mask.any():
+                        raise ValueError("Refinement must return a nonempty boolean full-image mask.")
+                    added = append_candidates([
+                        replace(replacement, generator_prompt=replacement.generator_prompt or prompt)
+                    ], generated=True)
+                    print(f"Candidate {added[0]} refined from {index} | {prompt}")
+                else:
+                    print(f"Candidate {index}: {message}")
+                log(
+                    key, "in_progress", action="candidate_refinement", source_index=index,
+                    prompt=prompt, candidate_indices=added, applied=bool(added), message=message,
+                )
+                record("candidate_refinement")
+                continue
             if command in {"correct", "add", "box", "paint", "brush", "split", "own"}:
+                if command == "box":
+                    target, _, text = argument.partition(" ")
+                    try:
+                        numeric = bool([float(value) for value in text.split()])
+                    except ValueError:
+                        numeric = False
+                    if not numeric:
+                        row = find_tool(state, target)
+                        ensure_editable(state, row)
+                        if collect_box is None or predict_crop is None:
+                            raise ValueError("Interactive crop prompting is unavailable.")
+                        label = canonical_tool_label(row["Tool Name"], row["Tool Class"], {})
+                        prompt = text.strip() or label
+                        box = collect_box(image, f"Tool {target} — {label} | {prompt}")
+                        if box is None:
+                            continue
+                        additions = predict_in_crop(image, box, prompt, predict_crop)
+                        start = len(state.candidates)
+                        state.candidates.extend(
+                            replace(
+                                candidate, identity=f"candidate-{start + index}",
+                                generator_prompt=candidate.generator_prompt or prompt,
+                            )
+                            for index, candidate in enumerate(additions)
+                        )
+                        added = list(range(start, len(state.candidates)))
+                        log(
+                            key, "in_progress", action="box_text_prompt", tool_id=target,
+                            prompt=prompt, bounds=box, candidate_indices=added,
+                        )
+                        if len(added) == 1:
+                            assign_candidates(row, added)
+                            print(f"Tool {target}: assigned crop candidate {added[0]}.")
+                        elif added:
+                            print(f"Crop prompt returned candidates {added}. Inspect them and assign the best one.")
+                        else:
+                            print("Crop prompt returned no masks; previous assignment retained.")
+                        record("box_text_prompt")
+                        continue
                 apply_local_edit(
                     command, argument, state,
                     lambda row, raw: assigned_candidate(row, apply_order=not raw),
@@ -433,15 +708,15 @@ def review_image_instances(
                 elif not argument:
                     message = f"Unused proposals: {sorted(unused)}. Preview them, then use discard confirm (undoable)."
                     print(message)
-                    if report is not None:
-                        report(message)
                 else:
                     raise ValueError("Use discard to preview or discard confirm to apply.")
                 continue
             if command in {"q", "s", "r"}:
                 record(command)
+                decision = {"q": "quit", "s": "skipped", "r": "rejected"}[command]
+                save_preview(decision)
                 return ImageReview(
-                    {"q": "quit", "s": "skipped", "r": "rejected"}[command],
+                    decision,
                     state.instances,
                     [],
                     [],
@@ -449,6 +724,10 @@ def review_image_instances(
             if command == "inspect":
                 if argument or not (state.ownership or state.depth_order):
                     raise ValueError("Use inspect after setting a front-to-back order.")
+                if file_mode:
+                    assert saved_review is not None
+                    print(f"Inspect {saved_review.directory / 'overview.png'} and the earlier revisions in history/.")
+                    continue
                 if inspect_order is None:
                     raise ValueError("Overlap inspection is unavailable in this reviewer.")
                 inspect_pending = True
@@ -467,6 +746,7 @@ def review_image_instances(
                     continue
                 if argument.strip() == "impossible":
                     record("incompatible_depth_order")
+                    save_preview("rejected")
                     return ImageReview("rejected", state.instances, [], [])
                 tool_ids = argument.replace(",", " ").split()
                 by_tool = {
@@ -559,21 +839,58 @@ def review_image_instances(
                 log(key, "in_progress", action="declare", instance=row)
             elif command == "p" and argument:
                 additions = predict(argument)
-                start = len(state.candidates)
-                print(
-                    f"Prompt {argument!r} returned {len(additions)} mask candidate(s)."
-                )
-                state.candidates.extend(
-                    replace(candidate, identity=f"candidate-{start + index}")
-                    for index, candidate in enumerate(additions)
-                )
+                added = append_candidates([
+                    replace(
+                        candidate,
+                        generator_prompt=candidate.generator_prompt or argument,
+                    )
+                    for candidate in additions
+                ])
+                print(f"Prompt {argument!r}: candidates {added}." if file_mode else f"Prompt {argument!r} returned {len(added)} mask candidate(s).")
                 log(
                     key,
                     "in_progress",
                     action="reprompt",
                     prompt=argument,
-                    candidate_indices=list(range(start, len(state.candidates))),
+                    candidate_indices=added,
                 )
+            elif file_mode and command in {"merge", "subtract"}:
+                if command == "merge":
+                    if not argument.strip():
+                        raise ValueError("Use merge 0,2 to combine at least two candidates.")
+                    sources = indices(",".join(argument.replace(",", " ").split()))
+                    if len(sources) < 2:
+                        raise ValueError("Use merge 0,2 to combine at least two candidates.")
+                    mask = np.logical_or.reduce([state.candidates[index].mask for index in sources])
+                    prompt = f"candidate merge {','.join(map(str, sources))}"
+                    score = max(state.candidates[index].score for index in sources)
+                    generator = strongest_generator_prompt([state.candidates[index] for index in sources])
+                else:
+                    base, _, others = argument.partition(" ")
+                    if not base or not others.strip():
+                        raise ValueError("Use subtract BASE_INDEX OTHER_INDEX[,OTHER_INDEX...].")
+                    bases = indices(base)
+                    sources = indices(",".join(others.replace(",", " ").split()))
+                    if len(bases) != 1 or bases[0] in sources:
+                        raise ValueError("Use subtract BASE_INDEX OTHER_INDEX[,OTHER_INDEX...].")
+                    source = state.candidates[bases[0]].mask
+                    mask = source & ~np.logical_or.reduce([state.candidates[index].mask for index in sources])
+                    if np.array_equal(mask, source):
+                        raise ValueError("These candidates do not overlap; nothing was subtracted.")
+                    prompt = f"candidate {bases[0]} minus candidates {','.join(map(str, sources))}"
+                    score = state.candidates[bases[0]].score
+                    generator = state.candidates[bases[0]].generator_prompt
+                    sources = bases + sources
+                if not mask.any():
+                    raise ValueError("The resulting mask is empty.")
+                index = len(state.candidates)
+                state.candidates.append(Candidate(
+                    mask, score, prompt, f"candidate-{index}", generator_prompt=generator,
+                ))
+                state.generated.add(index)
+                log(key, "in_progress", action=command, source_indices=sources, candidate_index=index)
+                record(command)
+                print(f"Created candidate {index}.")
             elif command in {"draw", "subtract", "click", "polygon"}:
                 parts = argument.split()
                 if (
@@ -617,7 +934,7 @@ def review_image_instances(
                         click_prompt = state.click_prompts.get(selected_index)
                         if (
                             click_prompt is None
-                            or click_prompt.instance_id != target_instance
+                            or click_prompt.instance_id not in {"", target_instance}
                         ):
                             raise ValueError(
                                 f"Candidate {selected_index} has no click prompt for tool {target_tool}."
@@ -629,7 +946,7 @@ def review_image_instances(
                                 state.click_prompts[index]
                                 for index in state.assignments.get(target_instance, [])
                                 if index in state.click_prompts
-                                and state.click_prompts[index].instance_id == target_instance
+                                and state.click_prompts[index].instance_id in {"", target_instance}
                             ]
                             click_prompt = (
                                 matching[-1]
@@ -647,13 +964,12 @@ def review_image_instances(
                         raise ValueError(
                             f"Candidate {edit_index} is assigned to another tool; clear that assignment before editing it."
                         )
-                    context = (
-                        state.candidates[edit_index].mask
+                    context_candidate = (
+                        state.candidates[edit_index]
                         if edit_index is not None
-                        else assigned_candidate(by_tool[target_tool]).mask
+                        else assigned_candidate(by_tool[target_tool])
                     )
-                    if option == "new":
-                        context = blank
+                    context = blank if option == "new" else context_candidate.mask
                     label = (
                         f"candidate {edit_index}"
                         if edit_index is not None
@@ -667,7 +983,7 @@ def review_image_instances(
                     )
                     if points is None:
                         continue
-                    click_prompt = replace(click_prompt, points=list(points))
+                    click_prompt = replace(click_prompt, instance_id=target_instance, points=list(points))
                     click_prompt.points = list(points)
                     state.active_prompts[target_instance] = click_prompt
                     if edit_index is not None:
@@ -681,7 +997,10 @@ def review_image_instances(
                         or prediction.mask.dtype != np.bool_
                     ):
                         raise ValueError("SAM3 must return a boolean full-image mask.")
-                    derived = prediction
+                    derived = replace(
+                        prediction,
+                        generator_prompt=(context_candidate.generator_prompt if seed is not None else None),
+                    )
                     details = {
                         "prompt_kind": "points",
                         "points": points,
@@ -698,9 +1017,10 @@ def review_image_instances(
                         raise ValueError(
                             "Polygon drawing is unavailable in this reviewer."
                         )
+                    source = assigned_candidate(by_tool[target_tool])
                     drawn = draw(
                         image,
-                        assigned_candidate(by_tool[target_tool]).mask.copy(),
+                        source.mask.copy(),
                         f"Tool {target_tool} — {canonical_tool_label(by_tool[target_tool]['Tool Name'], by_tool[target_tool]['Tool Class'], {})}",
                     )
                     if drawn is None:
@@ -717,6 +1037,7 @@ def review_image_instances(
                         1.0,
                         f"manually drawn tool {target_tool}",
                         f"candidate-{len(state.candidates)}",
+                        generator_prompt=source.generator_prompt,
                     )
                     details = {"method": "polygon"}
                     if command == "polygon":
@@ -736,7 +1057,8 @@ def review_image_instances(
                                 "SAM3 must return a boolean full-image mask."
                             )
                         derived = replace(
-                            prediction, identity=f"candidate-{len(state.candidates)}"
+                            prediction, identity=f"candidate-{len(state.candidates)}",
+                            generator_prompt=source.generator_prompt,
                         )
                         details = {"prompt_kind": "polygon_mask"}
                 else:
@@ -909,8 +1231,9 @@ def review_image_instances(
                     and target != "all"
                     and not state.assignments.get(targets[0]["Instance ID"])
                 ):
+                    assignment = f"INDEX {target}" if file_mode else f"{target} INDEX"
                     raise ValueError(
-                        f"Assign tool {target} a mask with 'g {target} INDEX' before refinement."
+                        f"Assign tool {target} a mask with 'g {assignment}' before refinement."
                     )
                 for row in targets:
                     if row["Instance ID"] in state.locked:
@@ -926,10 +1249,11 @@ def review_image_instances(
                         )
                     elif state.assignments.get(identity):
                         assert refine is not None
-                        prompt = prompt_override or canonical_tool_label(
+                        seed = assigned_candidate(row)
+                        prompt = prompt_override.strip() or seed.generator_prompt or canonical_tool_label(
                             row["Tool Name"], row["Tool Class"], {}
                         )
-                        replacement, message = refine(assigned_candidate(row), prompt)
+                        replacement, message = refine(seed, prompt)
                         if replacement is not None:
                             if (
                                 replacement.mask.shape != (image.height, image.width)
@@ -940,7 +1264,8 @@ def review_image_instances(
                                 )
                             state.cleaned.pop(identity, None)
                             state.refinements[identity] = replace(
-                                replacement, identity=identity
+                                replacement, identity=identity,
+                                generator_prompt=replacement.generator_prompt or prompt,
                             )
                         print(f"Tool {row['Tool ID']}: {message}")
                         log(
@@ -960,6 +1285,10 @@ def review_image_instances(
                 record(command)
             elif command in {"g", "u", "v"}:
                 target, _, value = argument.partition(" ")
+                if file_mode and command == "g":
+                    if not target or not value.strip():
+                        raise ValueError("Use g INDEX TOOL_ID.")
+                    target, value = value.strip(), target
                 target_row = next(
                     (row for row in state.instances if row["Tool ID"] == target), None
                 )
@@ -977,29 +1306,11 @@ def review_image_instances(
                 ensure_editable(state, row)
                 if command == "g":
                     if not value.strip():
+                        assignment = f"0 {row['Tool ID']}" if file_mode else f"{row['Tool ID']} 0"
                         raise ValueError(
-                            f"Provide a candidate number: g {row['Tool ID']} 0 (or 0,2 to group pieces)."
+                            f"Provide a candidate number: g {assignment} (or 0,2 to group pieces)."
                         )
-                    values = indices(value)
-                    if any(not state.candidates[index].mask.any() for index in values):
-                        raise ValueError("Cannot assign an empty mask as visible.")
-                    if any(
-                        set(values) & set(assigned)
-                        for owner, assigned in state.assignments.items()
-                        if owner != identity
-                    ):
-                        raise ValueError(
-                            "Clear the other tool's assignment before reusing a candidate."
-                        )
-                    state.before_edits.pop(identity, None)
-                    state.assignments[identity] = values
-                    state.active_prompts.pop(identity, None)
-                    state.cleaned.pop(identity, None)
-                    state.refinements.pop(identity, None)
-                    state.excluded.difference_update(values)
-                    state.ignored.difference_update(values)
-                    if state.states.get(identity) not in {"clear", "partial", "severe"}:
-                        state.states[identity] = "clear"
+                    assign_candidates(row, indices(value))
                 elif command == "u":
                     state.before_edits.pop(identity, None)
                     state.active_prompts.pop(identity, None)
@@ -1108,9 +1419,10 @@ def review_image_instances(
                                 f"Use 'v {row['Tool ID']} absent' or 'v {row['Tool ID']} occluded' "
                                 "only if the tool is absent or fully hidden."
                             )
+                        assignment = f"INDEX {row['Tool ID']}" if file_mode else f"{row['Tool ID']} INDEX"
                         raise ValueError(
                             f"Resolve tool {row['Tool ID']} before acceptance. Assign its mask with "
-                            f"'g {row['Tool ID']} INDEX' (comma-separated indices combine pieces), "
+                            f"'g {assignment}' (comma-separated indices combine pieces), "
                             f"or explicitly mark it 'v {row['Tool ID']} absent' or "
                             f"'v {row['Tool ID']} occluded' if appropriate."
                         )
@@ -1119,7 +1431,7 @@ def review_image_instances(
                     set(range(len(state.candidates)))
                     - used - state.excluded - state.ignored - state.removed
                 )
-                if unresolved:
+                if unresolved and not file_mode:
                     raise ValueError(
                         f"Assign, exclude, or ignore candidates {sorted(unresolved)}."
                     )
@@ -1130,7 +1442,11 @@ def review_image_instances(
                         "from front to back, inspect the result, then 'a'. "
                         "Use 'order impossible' to reject incompatible arrangements."
                     )
+                if unresolved:
+                    state.excluded.update(unresolved)
+                    print(f"Excluded unused candidates {sorted(unresolved)}.")
                 record("resolved")
+                save_preview("accepted")
                 return ImageReview(
                     "accepted",
                     state.instances,
@@ -1144,8 +1460,6 @@ def review_image_instances(
             state = decode_state(before)
             log(key, "in_progress", action="command_failed", command=response, message=str(error))
             print(error)
-            if report is not None:
-                report(str(error))
         except BaseException:
             state = decode_state(before)
             raise
@@ -1169,7 +1483,5 @@ def review_image_instances(
                             command=response, message=message,
                         )
                         print(message)
-                        if report is not None:
-                            report(message)
                         break
             history.commit(state)

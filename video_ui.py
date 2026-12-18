@@ -5,18 +5,14 @@ from __future__ import annotations
 import gc
 import math
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import numpy as np
 from PIL import Image, ImageDraw
 
 from image_review import Candidate
 from image_refinement import tool_crop
-from image_ui import collect_clicks  # Shared mouse editor for image and video prompts.
+from image_ui import collect_clicks, select_region  # Shared image and video prompts.
 from video_data import Mask
-
-if TYPE_CHECKING:
-    from matplotlib.backend_bases import KeyEvent, MouseEvent
 
 
 def overlay_preview(
@@ -107,47 +103,3 @@ def show_frame(
     axis.axis("off")
     plt.show(block=False)
     plt.pause(0.001)
-
-
-def select_region(image: Image.Image) -> tuple[int, int, int, int] | None:
-    import matplotlib.pyplot as plt
-    from matplotlib.backend_bases import MouseButton
-    from matplotlib.widgets import RectangleSelector
-
-    plt.close("all")
-    gc.collect()
-    figure, axis = plt.subplots(figsize=(9, 8))
-    axis.imshow(image)
-    axis.set_title("Drag a rectangle. Enter: select. Esc: cancel.")
-    accepted = False
-
-    def selected(press: MouseEvent, release: MouseEvent) -> None:
-        pass
-
-    selector = RectangleSelector(
-        axis,
-        selected,
-        button=[MouseButton.LEFT],
-        interactive=True,
-        minspanx=1,
-        minspany=1,
-    )
-
-    def key(event: KeyEvent) -> None:
-        nonlocal accepted
-        if event.key in {"enter", "escape"}:
-            accepted = event.key == "enter"
-            plt.close(figure)
-
-    figure.canvas.mpl_connect("key_press_event", key)
-    plt.show(block=True)
-    if not accepted:
-        return None
-    left, right, top, bottom = selector.extents
-    box = (
-        max(0, math.floor(left)),
-        max(0, math.floor(top)),
-        min(image.width, math.ceil(right)),
-        min(image.height, math.ceil(bottom)),
-    )
-    return box if box[0] < box[2] and box[1] < box[3] else None

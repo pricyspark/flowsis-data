@@ -302,6 +302,58 @@ def test_skipped_priority_is_stable_across_batches(
 
 
 @pytest.mark.parametrize(
+    "flags, expected",
+    [
+        ([], ["b1", "c1", "a1", "c2", "a2", "b2"]),
+        (["--sample-order", "manifest"], ["a1", "a2", "b1", "c1", "c2", "b2"]),
+        (["--skipped-first"], ["b2", "b1", "c1", "a1", "c2", "a2"]),
+    ],
+)
+def test_multi_tool_review_spreads_sample_setups(tmp_path, monkeypatch, flags, expected):
+    from image_review import ImageReview
+
+    monkeypatch.chdir(tmp_path)
+    Path("images/multi").mkdir(parents=True)
+    keys = ["a0", "a1", "a2", "b1", "b2", "c1", "c2"]
+    images = []
+    objects = []
+    for key in keys:
+        filepath = f"images/multi/{key}.png"
+        Image.new("RGB", (10, 10)).save(filepath)
+        images.append({"Image ID": key, "Filepath": filepath, "Sample ID": key[0]})
+        objects.extend({
+            "Image ID": key, "Instance ID": f"{key}-{tool}", "Tool ID": tool,
+            "Tool Class": "scissors", "Tool Name": "iris", "Confidence": "1",
+        } for tool in ("15", "47"))
+    write_csv("image_manifest.csv", images, ["Image ID", "Filepath", "Sample ID"])
+    write_csv("image_object_manifest.csv", objects, IMAGE_OBJECT_FIELDS)
+    log = annotate.ReviewLog(Path("image_review.jsonl"))
+    log.append("a0", "accepted")
+    log.append("b2", "skipped")
+
+    class Backend:
+        def __init__(self, *args, **kwargs):
+            self.refine_crop = False
+
+        def predict(self, images, prompts):
+            return [[] for _ in images]
+
+    seen = []
+
+    def review(image, candidates, instances, *, key, **kwargs):
+        seen.append(key)
+        return ImageReview("skipped", instances, [], [])
+
+    monkeypatch.setattr(annotate, "Sam3ImageBackend", Backend)
+    monkeypatch.setattr(annotate, "review_image_instances", review)
+    annotate.annotate_images(annotate.parse_args([
+        "images", "--data-dir", ".", "--multi-tool", "--batch-size", "2", *flags,
+    ]))
+    assert seen == expected
+    assert [row["Image ID"] for row in read_csv("image_manifest.csv")] == keys
+
+
+@pytest.mark.parametrize(
     "count, commands, selected_index",
     [
         (1, ["a"], 0),
@@ -428,7 +480,6 @@ def test_fragment_merging_remains_opt_in(flags):
         (["--tool-id", "8", "--single-tool"], []),
         (["--sample-id", "single-sample", "--multi-tool"], []),
         (["--sample-id", "multi-sample", "--multi-tool"], ["multi"]),
-        (["--multi-tool", "--new"], ["multi"]),
     ],
 )
 def test_cli_selects_review_per_image_in_mixed_batch(
@@ -488,12 +539,7 @@ def test_cli_selects_review_per_image_in_mixed_batch(
     def multi_review(image, candidates, instances, *, key, **kwargs):
         calls.append((key, "explicit"))
         assert len(instances) == 2
-        if "--new" in flags:
-            assert isinstance(kwargs["show_tools"].__self__, annotate.MultiToolCanvas)
-            assert kwargs["read_command"] is not None
-        else:
-            assert kwargs["show_tools"] is annotate.show_tool_review
-            assert kwargs["read_command"] is None
+        assert kwargs["show_tools"] is annotate.show_tool_review
         return ImageReview("skipped", instances, [], [])
 
     monkeypatch.setattr(annotate, "Sam3ImageBackend", Backend)

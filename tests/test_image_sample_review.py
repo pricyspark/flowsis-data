@@ -290,9 +290,8 @@ def test_focus_edits_only_one_image_and_returns_to_sample(monkeypatch):
         sample_review, "show_sample",
         lambda images, sample, focus=None: views.append(focus),
     )
-    quit_requested = sample_review.review_sample(
-        items, "7", backend, read_command=lambda _: next(commands)
-    )
+    monkeypatch.setattr("builtins.input", lambda _: next(commands))
+    quit_requested = sample_review.review_sample(items, "7", backend)
     assert quit_requested
     assert views == [None, None, 1, 1, None]
     assert backend.calls == [([items[1].image], ["fine scissors"])]

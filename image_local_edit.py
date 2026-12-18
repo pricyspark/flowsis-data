@@ -61,24 +61,6 @@ def crossing_region(overlap: NDArray[np.bool_], x: float, y: float) -> NDArray[n
     return components == label
 
 
-def proposal_groups(candidates: Sequence[Candidate], threshold: float = 0.95) -> list[list[int]]:
-    """Group near-identical proposals for display; retain every source candidate."""
-    groups: list[list[int]] = []
-    for index, candidate in enumerate(candidates):
-        if not candidate.mask.any() or candidate.prompt == "[removed]":
-            continue
-        for group in groups:
-            reference = candidates[group[0]].mask
-            intersection = np.count_nonzero(candidate.mask & reference)
-            union = np.count_nonzero(candidate.mask | reference)
-            if intersection / union >= threshold:
-                group.append(index)
-                break
-        else:
-            groups.append([index])
-    return groups
-
-
 def find_tool(state: ReviewState, tool_id: str) -> dict[str, str]:
     row = next((row for row in state.instances if row["Tool ID"] == tool_id), None)
     if row is None:

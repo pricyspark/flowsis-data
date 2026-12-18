@@ -7,9 +7,9 @@ import io
 import json
 import os
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 from zipfile import BadZipFile
 
 import numpy as np
@@ -25,6 +25,7 @@ class CandidateData(TypedDict):
     prompt: str
     identity: str
     visibility: str
+    generator_prompt: NotRequired[str | None]
 
 
 @dataclass
@@ -71,6 +72,7 @@ def encode_state(state: ReviewState) -> bytes:
             "prompt": value.prompt,
             "identity": value.identity,
             "visibility": value.visibility,
+            "generator_prompt": value.generator_prompt,
         }
 
     # Active and indexed histories must refer to the same prompt after restore.
@@ -124,7 +126,7 @@ def encode_state(state: ReviewState) -> bytes:
 
 
 def decode_state(data: bytes) -> ReviewState:
-    from image_review import Candidate, ClickPrompt
+    from image_review import Candidate, ClickPrompt, legacy_text_prompt, strongest_generator_prompt
 
     with np.load(io.BytesIO(data), allow_pickle=False) as arrays:
         metadata = json.loads(str(arrays["metadata"]))
@@ -138,7 +140,7 @@ def decode_state(data: bytes) -> ReviewState:
             pixels = np.unpackbits(arrays[name], count=int(np.prod(shape)))
             return pixels.reshape(shape).astype(np.bool_)
 
-        def candidate(value: CandidateData) -> Candidate:
+        def candidate(value: CandidateData, *, infer_text: bool = True) -> Candidate:
             pixels = mask(value["mask"])
             if pixels is None:
                 raise ValueError("Checkpoint candidate has no mask.")
@@ -148,7 +150,25 @@ def decode_state(data: bytes) -> ReviewState:
                 value["prompt"],
                 value["identity"],
                 value["visibility"],
+                value.get("generator_prompt", legacy_text_prompt(value["prompt"]) if infer_text else None),
             )
+
+        candidates: list[Candidate] = []
+        for value in metadata["candidates"]:
+            restored = candidate(value)
+            if "generator_prompt" not in value and restored.generator_prompt is None:
+                # Old derived masks encode their source indices in the display label.
+                parts = restored.prompt.split()
+                sources = []
+                if len(parts) == 3 and parts[:2] == ["candidate", "merge"]:
+                    sources = parts[2].split(",")
+                elif len(parts) >= 3 and parts[0] == "candidate" and parts[2] == "minus":
+                    sources = [parts[1]]
+                if sources and all(index.isdecimal() and int(index) < len(candidates) for index in sources):
+                    restored = replace(restored, generator_prompt=strongest_generator_prompt(
+                        [candidates[int(index)] for index in sources]
+                    ))
+            candidates.append(restored)
 
         prompts = [
             ClickPrompt(
@@ -167,7 +187,7 @@ def decode_state(data: bytes) -> ReviewState:
                 raise ValueError("Checkpoint ownership has no mask.")
             ownership[key] = pixels
         return ReviewState(
-            candidates=[candidate(value) for value in metadata["candidates"]],
+            candidates=candidates,
             instances=metadata["instances"],
             shape=(int(shape[0]), int(shape[1])),
             assignments=metadata["assignments"],
@@ -178,7 +198,7 @@ def decode_state(data: bytes) -> ReviewState:
             generated=set(metadata["generated"]),
             locked=set(metadata["locked"]),
             before_edits={
-                key: candidate(value)
+                key: candidate(value, infer_text=False)
                 for key, value in metadata.get("before_edits", {}).items()
             },
             refinements={
@@ -186,10 +206,10 @@ def decode_state(data: bytes) -> ReviewState:
                 for key, value in metadata["refinements"].items()
             },
             cleaned={
-                key: candidate(value) for key, value in metadata["cleaned"].items()
+                key: candidate(value, infer_text=False) for key, value in metadata["cleaned"].items()
             },
             ordered={
-                key: candidate(value) for key, value in metadata["ordered"].items()
+                key: candidate(value, infer_text=False) for key, value in metadata["ordered"].items()
             },
             ownership={
                 key: value for key, value in ownership.items() if value is not None
@@ -219,7 +239,11 @@ class ReviewHistory:
                     if int(data["version"]) != 1:
                         raise ValueError("unsupported checkpoint version")
                     if str(data["fingerprint"]) != fingerprint:
-                        print("Review checkpoint is stale; starting fresh predictions.")
+                        print(
+                            "Review checkpoint is stale: review inputs have changed (image pixels, declared tools, "
+                            "model, threshold, or configured prompts). Starting fresh "
+                            "predictions instead of restoring the previous draft."
+                        )
                         return
                     self.baseline = data["baseline"].tobytes()
                     self.frames = [
@@ -229,8 +253,8 @@ class ReviewHistory:
                     self.position = int(data["position"])
                     if not 0 <= self.position < len(self.frames):
                         raise ValueError("invalid history position")
-                    decode_state(self.frames[self.position])
-                    decode_state(self.baseline)
+                    self.frames[self.position] = encode_state(decode_state(self.frames[self.position]))
+                    self.baseline = encode_state(decode_state(self.baseline))
             except (OSError, ValueError, KeyError, TypeError, BadZipFile) as error:
                 raise ValueError(
                     f"Cannot restore review checkpoint {path}: {error}"
@@ -257,6 +281,7 @@ class ReviewHistory:
         if not 0 <= position < len(self.frames):
             raise ValueError("Nothing to undo." if offset < 0 else "Nothing to redo.")
         state = decode_state(self.frames[position])
+        self.frames[position] = encode_state(state)
         self.position = position
         self.save()
         return state

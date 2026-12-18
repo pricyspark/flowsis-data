@@ -807,6 +807,10 @@ python annotate.py images --multi-tool
 This selects images with multiple declared tools in `image_object_manifest.csv`,
 regardless of their folder or manifest position. Existing review decisions still
 apply; add `--skipped-first` to prioritize previously skipped multi-tool images.
+Multi-tool review takes one pending image per sample setup in each pass,
+starting with setups that have the fewest accepted images. This spreads review
+across the available setups, including when a session is restarted. To review
+the images in their manifest order, use `--sample-order manifest`.
 To review only single-tool images, skipping multi-tool captures:
 
 ```shell
@@ -814,7 +818,8 @@ python annotate.py images --single-tool
 ```
 
 The two filters are mutually exclusive. Without either flag, both kinds of images
-are reviewed in manifest order. `--single-tool` only filters images; add
+are reviewed, keeping single-tool samples together and spreading multi-tool
+images across setups. `--single-tool` only filters images; add
 `--merge-masks` separately if predicted fragments should be merged.
 
 To jump directly to a tool or sample:
@@ -846,53 +851,99 @@ masks, use the explicit per-tool crop refinement described below.
 Predictions may overlap, but accepted instance masks must not share pixels.
 Resolve any remaining overlaps after corrections using the ordering step below.
 
-Multi-tool review defaults to the original Matplotlib previews and terminal
-commands, including the overview and one crop panel per tool:
+Multi-tool review uses Matplotlib previews with an overview and one crop panel
+per tool, and terminal commands:
 
 ```shell
 python annotate.py images --multi-tool
 ```
 
-To opt into the new persistent editing canvas:
+Useful text prompts from accepted views are included in subsequent initial
+predictions for that sample; masks are predicted independently.
 
-```shell
-python annotate.py images --multi-tool --new
-```
-
-Both interfaces use the same saved review drafts and final annotations. The
-single-tool tiled sample reviewer is available with either setting. The canvas
-controls described below require `--new`; the terminal assignment commands work
-in both interfaces.
-
-The new interface uses a persistent Matplotlib canvas. Select the physical tool
-at left, then select a proposal or choose a correction mode. The overview keeps
-its zoom and tool selection between operations; the right panel shows the
-selected tool at a closer scale. Tool colors remain stable across assignments.
-Other views of the same sample appear as reference thumbnails, with accepted
-views first. Useful text prompts from accepted views are included in subsequent
-initial predictions for that sample; masks are predicted independently.
-Terminal commands remain available alongside the canvas.
-
-The canvas processes GUI events without repeatedly raising the window, so you
-can switch to the terminal or other applications. Display images and overlays
-use bounded previews, and staged clicks and brush strokes redraw separately.
-Clicks, edits, model prompts, and saved masks still use original image pixels.
-The right panel reloads its visible crop from the original image and mask when
-you zoom or pan. Close inspection shows actual mask pixels rather than enlarged
-thumbnail blocks; changing edit modes preserves that zoom.
-
-Both interfaces save an atomic checkpoint after each successful edit in
+The reviewer saves an atomic checkpoint after each successful edit in
 `image_review_state/` beside the review log (a custom log name uses
 `<log stem>_state/`). It includes actual
 candidate and edited masks, assignments, points, visibility, locks, crossing
-ownership, and up to 40 undo states. Skipping, quitting, or closing the canvas
-retains this draft. Rejected images also retain their drafts so an accidental
+ownership, and up to 40 undo states. Skipping or quitting retains this draft.
+Rejected images also retain their drafts so an accidental
 rejection can be undone. Rerunning the command restores it without rerunning initial
 predictions. Changed source pixels, tool metadata, model, or threshold invalidate
 a stale draft, as do changes to configured text prompts. Completed images retain
 their normal mask bundles and manifest records; their draft is removed after
 saving an accepted review. Older JSONL logs alone cannot
 restore edits made before mask checkpoints were introduced.
+
+#### Saved-file multi-tool review
+
+To review saved PNGs with terminal commands, enable the file-based reviewer.
+
+```bash
+python annotate.py images --multi-tool --file-review
+```
+
+The terminal prints the preview directory for the current image. By default it
+is under `mask-review/annotations/`, mirroring the image filepath without its
+extension. Set `--review-preview-dir PATH` to choose another local directory.
+These previews are independent of the data directory and its DVC-backed masks.
+
+- `raw.png` shows the original image at preview resolution.
+- `overview.png` shows the original image, a single-tool reference photograph
+  for each declared Tool ID, and a separate crop of its assigned mask. The
+  reference occupies the tool's panel until a visible mask is assigned. Magenta
+  highlights overlapping assigned pixels.
+- `candidates/candidate-000.png`, etc., show individual mask overlays and
+  close-ups with their prompt and score.
+- `tools/` contains the individual current tool panels.
+- `references/` contains the reference photographs retrieved from local
+  single-tool images. Reviewed photographs with valid bounding boxes are
+  preferred and cropped to the tool; other available photographs are shown in
+  full. The index records their source filepaths.
+- `index.txt` lists candidate prompts, assignments, tool visibility and preview
+  filenames. Each saved revision has a numbered overview PNG and text index in
+  `history/`, referencing its mask previews in `assets/`.
+
+Open the current PNGs in an image viewer. Candidate previews are generated once
+per distinct mask and prompt; assigning an existing candidate updates only the
+affected tool panels and overview. The reviewer opens a Matplotlib window for
+point prompts, crop selection, and polygon drawing. Preview images are bounded to 960 pixels per
+panel; mask operations and saved annotations use the original image dimensions.
+
+The essential file-review commands use candidate numbers first for assignment.
+
+| Command | Action |
+| --- | --- |
+| `g 0 15` | Assign candidate 0 to Tool ID 15. `g 0,2 15` groups fragments. |
+| `merge 0,2` | Create a new candidate from the union of masks 0 and 2. |
+| `subtract 0 2,3` | Create a new candidate from mask 0 after removing the pixels of masks 2 and 3. |
+| `click` | Open point prompting and create a new unassigned candidate. |
+| `box` | Draw a rectangle and create a candidate using a SAM3 spatial box prompt. |
+| `box scissors` | Draw a crop and run the `scissors` text prompt within it, saving every returned mask as an unassigned candidate. |
+| `refine candidate 2 [TEXT]` | Refine candidate 2 using its generator text prompt or an explicit override, saving a new candidate. |
+| `refine 15 [TEXT]` | Rerun SAM3 on a padded crop of tool 15 using the assigned mask's generator text prompt, or an optional override. |
+| `a` | Accept the resolved, non-overlapping tool masks and exclude remaining unused candidates. |
+| `p TEXT` | Generate more numbered candidates with another prompt. |
+| `undo` / `redo` | Restore the previous or next draft state. |
+| `status` | Show the complete current candidate and tool list. |
+| `help` / `help all` | Show the common commands or the complete command list. |
+
+Click, box, merge, subtract, and candidate refinement create unassigned masks.
+Inspect the newly numbered candidate before assigning it with `g`. Candidate
+refinement requires an explicit text prompt if the source candidate has no text
+generator or assigned Tool ID. Refinement chooses a crop prediction by its
+agreement with the existing assigned mask and keeps the previous mask if the
+result is ambiguous, poorly matched, or clipped. Compare the updated tool panel
+with the previous revision and use `undo` or `restore TOOL_ID` if needed.
+
+For `box [TEXT]`, drag the rectangle around the target and press Enter to run
+segmentation, or Esc to cancel. Bare `box` passes the selected rectangle to
+SAM3 as a spatial box prompt. With text, SAM3 only sees the selected crop;
+pixels outside it are empty in the generated candidates. Use `status` to
+redisplay detailed candidate information during a review.
+
+The file reviewer shares the normal checkpoint and annotation formats, so an
+unfinished image can also be resumed in the live-preview reviewer. Reopening a
+saved draft preserves its candidate numbers and edits.
 
 To return a rejected image to pending review, use its manifest filepath or Image ID:
 
@@ -906,35 +957,11 @@ Run your usual `annotate.py images` command afterward to review it again.
 Accepted images cannot be reopened with this command. Rejections made before
 draft retention was added require fresh predictions if no checkpoint remains.
 
-**Reset the current image:** click **Reset image** or enter `reset`. This restores
-the original predictions and declarations and clears all assignments, corrections,
-click histories, locks, exclusions, and crossing decisions for this image.
-Reset is undoable. Click Undo/Redo, use Ctrl+Z/Ctrl+Y on the canvas, or enter
-`undo`/`redo`; the bounded history also survives reopening a draft.
-
-For routine editing, select a tool and choose a canvas mode:
-
-- **Select proposal:** click a mask; Shift-click adds another fragment. Near-identical
-  proposals share one outline and a label such as `2/5`; source numbers remain
-  available in the terminal and the Masks field.
-- **Correct mask:** stage positive left-clicks on missing tool pixels and negative
-  right-clicks on leakage, then Apply. The current mask seeds SAM3; compatible
-  consecutive corrections reuse decoder logits and cached image embeddings.
-- **Add piece:** click a disconnected visible portion and Apply. Its prediction is
-  added to the tool while preserving its existing visible pieces.
-- **Box:** drag a rectangle around the target and Apply for a SAM3 box prompt.
-- **Brush add/erase** or **Add/Erase polygon:** stage a local pixel edit and Apply.
-  Brush radius is in original image pixels. These edits do not rerun segmentation.
-- **Split piece:** select the source tool, enter the destination Tool ID in the
-  Split to Tool field, draw a polygon, and Apply to transfer those visible pixels.
-- **Crossing owner:** select the foreground tool and click a disputed region.
-  Different crossings can have different owners.
-
-Cancel clears staged geometry without altering the masks. Lock/unlock protects a
-finished tool from edits; newly added local pixels cannot overwrite locked tools.
-Discard unused first previews the unused proposals, then a second click excludes
-them. Undo restores exclusions. Prompts and model scores remain suggestions;
-the reviewer supplies physical tool identities.
+Enter `reset` to restore the current image's original predictions and declarations
+and clear its assignments, corrections, click histories, locks, exclusions, and
+crossing decisions.
+Enter `undo` or `redo` to navigate the bounded history, which also survives
+reopening a draft.
 
 The explicit assignment interface below is used **only for multi-tool images**.
 Single-tool images always use the simpler reviewer described above, including
@@ -968,11 +995,6 @@ If there are **no candidates**, try `p TEXT` with a suitable tool description,
 inspect the new predictions, and assign them. Use `s` to defer an image if
 prediction still fails. `a` alone does not assign masks in multi-tool review.
 
-The persistent canvas uses stable colors for physical tools. Unassigned proposal
-outlines retain candidate colors and numbers; near-identical proposals are grouped
-for display without deleting their source masks. The legacy tool-preview function
-continues to support candidate-colored panels.
-
 Use `remove 1,3` to discard unwanted candidates from the preview and active
 list. Candidate numbers are never renumbered or reused within the current
 image review session. Removing an assigned
@@ -984,11 +1006,8 @@ Removed masks cannot be reassigned or used for subtraction. Use `x 1,3` when
 you want to exclude candidates while retaining them for possible reassignment.
 Removal is recorded in the review log and does not change the final mask format.
 
-The overview shows current tool masks, optional unused proposal outlines, and
-magenta disputed regions. The selected tool's crop shows the current mask.
-Enable **Show edit outlines** to see yellow outlines of changed pixels; these
-are hidden by default and do not require another approval. Toggle **Show
-proposals** to inspect boundaries without alternative predictions in the way.
+The overview shows assigned masks, numbered candidate boxes, unassigned masks,
+and magenta disputed regions. Tool-specific crops show their current masks.
 
 Local commands use original image pixels:
 
@@ -1008,7 +1027,10 @@ review> discard confirm
 Point labels are 1 for the tool and 0 for background. `correct` replaces the
 selected tool's mask using its current mask as a prompt; `add` unions a new
 prediction with its visible pieces. Brush and polygon edits preserve pixels
-outside the selected region. General undo/redo covers these commands.
+outside the selected region, and the brush radius is in original image pixels.
+`lock` protects a finished tool from edits, while `unlock` allows further edits.
+`discard` lists unused candidates and `discard confirm` excludes them. General
+undo/redo covers these commands.
 
 #### Resolve overlapping masks with tool order
 
@@ -1075,8 +1097,8 @@ incorrect assignments, choose another physically correct order, or explicitly
 mark a genuinely fully hidden tool with `v TOOL_ID occluded` and resolve its
 unused candidates. Never mark a visible tool occluded just to pass validation.
 
-If tools pass over and under each other, select Crossing owner on the canvas,
-or enter `own TOOL_ID X Y` at each crossing. The selected tool keeps the disputed
+If tools pass over and under each other, enter `own TOOL_ID X Y` at each crossing.
+The selected tool keeps the disputed
 pixels it claims in that connected region; other crossings remain unchanged.
 This avoids requiring one global order. `order impossible` still rejects an
 unusable arrangement. Physical depth is supplied by the reviewer; side-by-side
@@ -1093,8 +1115,14 @@ review> refine 3 rongeur
 review> a
 ```
 
-`refine TOOL_ID` uses that tool's name and class as the prompt; optional text
-overrides it for that attempt. The command reruns segmentation on a padded crop
+`refine TOOL_ID` reuses the text prompt that generated the current assigned mask.
+For example, if `p metal tool` produced the assigned candidate, `refine TOOL_ID`
+uses `metal tool`. Candidate merges and groups use the generator prompt of the
+highest-scoring source with a text prompt, and subtraction retains the base
+candidate's prompt. Fresh spatial or manual masks without a text generator use
+the tool's name and class. Optional text overrides the prompt; a successful
+refinement retains the new generator prompt for subsequent refinements. The
+command reruns segmentation on a padded crop
 of the original pixels and maps the result back into full-image coordinates.
 It selects a prediction by agreement with the assigned mask, rather than by
 model score alone. Low agreement or similarly matching alternatives leave the
@@ -1290,6 +1318,7 @@ These controls currently apply to image review.
 | `g TOOL_ID 0,2` | Assign or combine candidates 0 and 2 into this tool's mask; replaces its previous assignment. |
 | `u TOOL_ID` | Clear an assignment, its refinement, and its visibility state. |
 | `click TOOL_ID [new\|INDEX\|reset]` | Revise the active SAM3 click prompt in place; `new` adds an independent portion, `INDEX` selects an earlier prompt, and `reset` clears the active prompt. |
+| `box TOOL_ID [TEXT]` | Draw a crop around the tool and run text segmentation inside it. |
 | `polygon TOOL_ID` | Draw a coarse mask prompt and let SAM3 generate the boundary; follow with `click TOOL_ID` for corrections. |
 | `draw TOOL_ID` | Trace/edit visible mask pixels using additive and subtractive polygons; automatically assign the saved result. |
 | `subtract TOOL_ID BASE_INDEX OTHER_TOOL_IDS` | Assign the source candidate minus one or more other tools' current masks; separate the other Tool IDs with commas. |

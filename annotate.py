@@ -4,8 +4,9 @@ import argparse
 import hashlib
 import json
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -34,19 +35,21 @@ from annotations import (
 )
 from masks import mask2xywh, save_mask_bundle
 from mask_cleanup import clean_mask, parse_cleanup
-from image_review import Candidate, review_image_instances
+from image_review import Candidate, legacy_text_prompt, review_image_instances
 from image_refinement import refine_tool
 from image_ui import (
     candidate_color,
     collect_clicks,
     draw_tool_mask,
+    read_review_command,
+    select_region,
     show_overlap_review,
     show_tool_review,
 )
 from image_spatial import Sam3SpatialBackend
 from image_sample_review import SampleImage, review_sample
 from image_review_state import ReviewHistory, state_path
-from image_review_canvas import CommandInput, MultiToolCanvas, SampleReference
+from image_review_files import SavedImageReview, single_tool_references
 
 
 class ReviewLog:
@@ -118,7 +121,7 @@ def extract_candidates(
     if len(scores) != len(masks) or len(identities) != len(masks):
         raise ValueError("SAM3 masks, scores, and identities must align.")
     return [
-        Candidate(mask.astype(np.bool_, copy=False), float(score), prompt, identity)
+        Candidate(mask.astype(np.bool_, copy=False), float(score), prompt, identity, generator_prompt=prompt)
         for mask, score, identity in zip(masks, scores, identities, strict=True)
         if keep_empty or bool(mask.any())
     ]
@@ -248,7 +251,6 @@ def review_candidates(
     auto_accept: bool,
     allow_occluded: bool = False,
     review_log: ReviewLog | None = None,
-    read_command: Callable[[str], str] | None = None,
 ) -> tuple[str, list[Candidate], list[Candidate], str | None, str]:
     """Return decision, selected/ignored candidates, new prompt, and visibility."""
     import matplotlib.pyplot as plt
@@ -284,7 +286,7 @@ def review_candidates(
             + ("o [0,2]=retain occluded tracks, " if allow_occluded else "")
             + "q=quit"
         )
-        response = (read_command or input)("review> ").strip()
+        response = read_review_command("review> ").strip()
         plt.close("all")
         command, _, argument = response.partition(" ")
         try:
@@ -690,6 +692,41 @@ def image_review_batches(
     return batches
 
 
+def spread_multi_tool_samples(
+    queue: Sequence[dict[str, str]],
+    rows: Sequence[Mapping[str, str]],
+    sources: Mapping[str, Sequence[Mapping[str, str]]],
+    review: ReviewLog,
+) -> list[dict[str, str]]:
+    """Take one pending image per setup per pass, starting with least-reviewed setups."""
+    def sample_key(row: Mapping[str, str]) -> tuple[str, str]:
+        sample = row.get("Sample ID", "").strip()
+        return ("sample", sample) if sample else ("image", row[IMAGE_ID_FIELD])
+
+    accepted = Counter(
+        sample_key(row)
+        for row in rows
+        if len(sources.get(row[IMAGE_ID_FIELD], [])) > 1
+        and review.decisions.get(row[IMAGE_ID_FIELD], {}).get("decision") == "accepted"
+    )
+    groups: dict[bool, dict[tuple[str, str], list[dict[str, str]]]] = {}
+    for row in queue:
+        if len(sources[row[IMAGE_ID_FIELD]]) > 1:
+            skipped = review.decisions.get(row[IMAGE_ID_FIELD], {}).get("decision") == "skipped"
+            groups.setdefault(skipped, {}).setdefault(sample_key(row), []).append(row)
+
+    reordered = []
+    for samples in groups.values():
+        ordered = sorted(samples, key=lambda sample: accepted[sample])
+        for round_rows in zip_longest(*(samples[sample] for sample in ordered)):
+            reordered.extend(row for row in round_rows if row is not None)
+    multi = iter(reordered)
+    return [
+        next(multi) if len(sources[row[IMAGE_ID_FIELD]]) > 1 else row
+        for row in queue
+    ]
+
+
 def successful_sample_prompts(
     rows: Sequence[Mapping[str, str]], review: ReviewLog
 ) -> dict[str, list[str]]:
@@ -701,56 +738,20 @@ def successful_sample_prompts(
             continue
         resolved = review.resolved.get(key, {})
         texts = [
-            item["prompt"]
+            item.get("generator_prompt", legacy_text_prompt(item["prompt"]))
             for fragments in resolved.get("assignments", {}).values()
             for item in fragments
         ]
-        texts.extend(item["prompt"] for item in resolved.get("refinements", {}).values())
-        texts.append(review.decisions[key].get("prompt", ""))
+        texts.extend(
+            item.get("generator_prompt", legacy_text_prompt(item["prompt"]))
+            for item in resolved.get("refinements", {}).values()
+        )
+        texts.append(legacy_text_prompt(review.decisions[key].get("prompt", "")))
         for text in texts:
-            if text and not text.startswith(
-                (
-                    "SAM3", "candidate", "manually", "local", "split",
-                    "box prompt", "correct visible", "add visible",
-                )
-            ):
+            if text:
                 if text not in prompts.setdefault(sample_id, []):
                     prompts[sample_id].append(text)
     return prompts
-
-
-def sample_references(
-    root: Path,
-    rows: Sequence[Mapping[str, str]],
-    current: Mapping[str, str],
-    review: ReviewLog,
-) -> list[SampleReference]:
-    sample_id = current.get("Sample ID", "")
-    if not sample_id:
-        return []
-    others = [
-        row
-        for row in rows
-        if row.get("Sample ID") == sample_id
-        and row[IMAGE_ID_FIELD] != current[IMAGE_ID_FIELD]
-        and (root / row["Filepath"]).is_file()
-    ]
-    others.sort(
-        key=lambda row: review.decisions.get(row[IMAGE_ID_FIELD], {}).get("decision")
-        != "accepted"
-    )
-    references = []
-    for row in others[:5]:
-        with Image.open(root / row["Filepath"]) as source:
-            thumbnail = source.convert("RGB")
-        thumbnail.thumbnail((320, 320))
-        status = review.decisions.get(row[IMAGE_ID_FIELD], {}).get("decision", "unreviewed")
-        references.append(
-            SampleReference(
-                thumbnail, f"Sample {sample_id} | {status}\n{Path(row['Filepath']).name}"
-            )
-        )
-    return references
 
 
 def review_fingerprint(
@@ -794,7 +795,9 @@ def review_background_images(
         try:
             show_candidates(image, [], filepath)
             while True:
-                command = input("e=accept empty, r=reject, s=skip, q=quit > ").strip()
+                command = read_review_command(
+                    "e=accept empty, r=reject, s=skip, q=quit > "
+                ).strip()
                 if command == "q":
                     return
                 if command in decisions:
@@ -886,6 +889,8 @@ def annotate_images(args: argparse.Namespace) -> None:
         )
         != args.skipped_first
     )
+    if args.sample_order == "spread" and not args.background:
+        queue = spread_multi_tool_samples(queue, rows, sources, review)
     if not queue:
         kind = ""
         if args.background:
@@ -899,6 +904,7 @@ def annotate_images(args: argparse.Namespace) -> None:
     if args.background:
         review_background_images(queue, root, args.mask_dir, review)
         return
+    reference_for = single_tool_references(root, rows, sources) if args.file_review else None
     device = torch.device(
         args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     )
@@ -909,7 +915,6 @@ def annotate_images(args: argparse.Namespace) -> None:
         refine_crop=args.refine_crop,
         single_tool=args.merge_masks,
     )
-    command_input = CommandInput()
     for sample_id, pending in image_review_batches(queue, sources, args.batch_size):
         images = [Image.open(root / row["Filepath"]).convert("RGB") for row in pending]
         inherited_prompts = successful_sample_prompts(rows, review)
@@ -983,7 +988,6 @@ def annotate_images(args: argparse.Namespace) -> None:
                 backend,
                 normalize_prompt=lambda text: normalize_tool_name(text, aliases),
                 batch_size=args.batch_size,
-                read_command=command_input.read,
             )
         for row, image, initial, prompts, sample_image in zip(
             pending, images, predicted, prompt_lists, sample_images, strict=True
@@ -1022,7 +1026,6 @@ def annotate_images(args: argparse.Namespace) -> None:
                     key=key,
                     auto_accept=args.auto_accept,
                     review_log=review,
-                    read_command=command_input.read,
                 )
                 if decision != "reprompt":
                     break
@@ -1034,54 +1037,63 @@ def annotate_images(args: argparse.Namespace) -> None:
                     raise ValueError(
                         "Ambiguous candidates require explicit assignment; disable --auto-accept."
                     )
+                duplicate_pairs = []
                 for left in range(len(candidates)):
                     for right in range(left + 1, len(candidates)):
-                        if (
-                            mask_iou(candidates[left].mask, candidates[right].mask)
-                            >= 0.9
-                        ):
-                            print(
-                                f"Possible duplicate candidates: {left}, {right}. Both retained for review."
-                            )
+                        iou = mask_iou(candidates[left].mask, candidates[right].mask)
+                        if iou >= 0.9:
+                            duplicate_pairs.append(f"{left}/{right} ({iou:.0%})")
+                if duplicate_pairs:
+                    if args.file_review:
+                        print("Similar candidates (IoU): " + ", ".join(duplicate_pairs))
+                    else:
+                        print(
+                            "Nearly identical mask candidates (intersection over union): "
+                            + ", ".join(duplicate_pairs)
+                            + ".\nInspect whether these cover one tool or a combined region. "
+                            "All candidates are available for assignment; exclude unused alternatives with x INDEX."
+                        )
                 # Reprompting appends candidates without replacing assigned fragments.
                 backend.refine_crop = False
-                canvas = (
-                    MultiToolCanvas(
-                        command_input, sample_references(root, rows, row, review)
-                    )
-                    if args.new
-                    else None
-                )
-                try:
-                    result = review_image_instances(
+                saved_review = (
+                    SavedImageReview(
+                        args.review_preview_dir / Path(row["Filepath"]).with_suffix(""),
                         image,
-                        candidates,
-                        instances,
-                        key=key,
-                        show=show_candidates,
-                        show_tools=canvas.show if canvas is not None else show_tool_review,
-                        read_command=canvas.read_command if canvas is not None else None,
-                        report=canvas.report if canvas is not None else None,
-                        history=histories[key],
-                        box_spatial=lambda box: backend.spatial(image, [], box=box),
-                        inspect_order=show_overlap_review,
-                        draw=draw_tool_mask,
-                        collect_points=collect_clicks,
-                        spatial=lambda points, seed: backend.spatial(image, points, seed),
-                        refine=lambda seed, prompt: refine_tool(
-                            image,
-                            seed,
-                            normalize_tool_name(prompt, aliases),
-                            lambda crop, text: backend.predict([crop], [text])[0],
-                        ),
-                        predict=lambda prompt: backend.predict(
-                            [image], [normalize_tool_name(prompt, aliases)]
-                        )[0],
-                        log=review.append,
+                        f"{row['Filepath']} ({key})",
+                        prompts,
+                        reference_for=reference_for,
                     )
-                finally:
-                    if canvas is not None:
-                        canvas.close()
+                    if args.file_review else None
+                )
+                result = review_image_instances(
+                    image,
+                    candidates,
+                    instances,
+                    key=key,
+                    show=show_candidates,
+                    show_tools=show_tool_review,
+                    saved_review=saved_review,
+                    history=histories[key],
+                    box_spatial=lambda box: backend.spatial(image, [], box=box),
+                    collect_box=select_region,
+                    predict_crop=lambda crop, text: backend.predict(
+                        [crop], [normalize_tool_name(text, aliases)]
+                    )[0],
+                    inspect_order=show_overlap_review,
+                    draw=draw_tool_mask,
+                    collect_points=collect_clicks,
+                    spatial=lambda points, seed: backend.spatial(image, points, seed),
+                    refine=lambda seed, prompt: refine_tool(
+                        image,
+                        seed,
+                        normalize_tool_name(prompt, aliases),
+                        lambda crop, text: backend.predict([crop], [text])[0],
+                    ),
+                    predict=lambda prompt: backend.predict(
+                        [image], [normalize_tool_name(prompt, aliases)]
+                    )[0],
+                    log=review.append,
+                )
                 decision, selected, ignored = (
                     result.decision,
                     result.selected,
@@ -1393,12 +1405,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     images.add_argument("--mask-dir", type=Path, default=Path("masks/images"))
     images.add_argument("--review-log", type=Path, default=Path("image_review.jsonl"))
     images.add_argument(
-        "--new",
+        "--file-review",
         action="store_true",
-        help=(
-            "Use the new persistent multi-tool editing canvas. "
-            "Default: original multi-tool previews with terminal commands."
-        ),
+        help="Use saved PNG previews and terminal commands for multi-tool review.",
+    )
+    images.add_argument(
+        "--review-preview-dir",
+        type=Path,
+        default=Path("mask-review/annotations"),
+        help="Local directory for file-review previews, relative to the current directory.",
     )
     images.add_argument(
         "--tool-id",
@@ -1424,6 +1439,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--skipped-first",
         action="store_true",
         help="Review previously skipped images first (default: skipped images last).",
+    )
+    images.add_argument(
+        "--sample-order",
+        choices=("spread", "manifest"),
+        default="spread",
+        help="Spread multi-tool review across sample setups (default), or use manifest order.",
     )
     tool_filter = images.add_mutually_exclusive_group()
     tool_filter.add_argument(

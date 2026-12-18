@@ -1,4 +1,4 @@
-"""Refine one assigned tool on original pixels and restore full-image coordinates."""
+"""Text segmentation on image crops and refinement of assigned tool masks."""
 
 from __future__ import annotations
 
@@ -30,6 +30,30 @@ def tool_crop(
         min(mask.shape[1], x + width + margin),
         min(mask.shape[0], y + height + margin),
     )
+
+
+def predict_in_crop(
+    image: Image.Image,
+    bounds: tuple[int, int, int, int],
+    prompt: str,
+    predict: Callable[[Image.Image, str], list[Candidate]],
+) -> list[Candidate]:
+    """Run text segmentation on a selected crop and place its masks in the full image."""
+    left, top, right, bottom = bounds
+    if not (0 <= left < right <= image.width and 0 <= top < bottom <= image.height):
+        raise ValueError("Choose a nonempty crop inside the image.")
+    shape = (bottom - top, right - left)
+    with image.crop(bounds) as crop:
+        predictions = predict(crop, prompt)
+    candidates = []
+    for candidate in predictions:
+        if candidate.mask.shape != shape or candidate.mask.dtype != np.bool_:
+            raise ValueError("Crop prediction must be a boolean mask matching the selected crop.")
+        if candidate.mask.any():
+            mask = np.zeros((image.height, image.width), dtype=np.bool_)
+            mask[top:bottom, left:right] = candidate.mask
+            candidates.append(replace(candidate, mask=mask))
+    return candidates
 
 
 def refine_tool(
@@ -65,12 +89,12 @@ def refine_tool(
         if not ranked or ranked[0][0] < 0.25 or ranked[0][1] < 0.5:
             return (
                 None,
-                "No prediction reliably matches the assigned tool; previous mask retained.",
+                "No prediction reliably matches the source mask; previous mask retained.",
             )
         if len(ranked) > 1 and ranked[0][0] - ranked[1][0] < 0.1:
             return (
                 None,
-                "Ambiguous crop predictions match this tool; previous mask retained.",
+                "Ambiguous crop predictions match the source mask; previous mask retained.",
             )
         candidate = ranked[0][2]
         mask = candidate.mask
@@ -89,7 +113,8 @@ def refine_tool(
             mask=full_mask,
             identity=seed.identity,
             visibility=seed.visibility,
-        ), (f"Refined on crop {bounds}; inspect the tool panel before accepting.")
+            generator_prompt=prompt,
+        ), (f"Refined on crop {bounds}; inspect the result.")
     return (
         None,
         "Refinement touches an interior crop edge after expansion; previous mask retained.",

@@ -11,7 +11,12 @@ from numpy.typing import NDArray
 from PIL import Image
 
 from image_review import Candidate
-from image_ui import candidate_color, collect_clicks, draw_tool_mask
+from image_ui import (
+    candidate_color,
+    collect_clicks,
+    draw_tool_mask,
+    read_review_command,
+)
 from mask_cleanup import clean_mask, parse_cleanup
 from masks import mask2xywh
 
@@ -119,7 +124,6 @@ def review_sample(
     *,
     normalize_prompt: Callable[[str], str] = str,
     batch_size: int = 4,
-    read_command: Callable[[str], str] | None = None,
 ) -> bool:
     """Resolve images in place; return whether the user requested quitting.
 
@@ -153,7 +157,7 @@ def review_sample(
                 "e=empty; r=reject; s=skip; back=sample overview; q=quit"
             )
         prompt = "sample> " if focus is None else f"image {focus}> "
-        response = (read_command or input)(prompt).strip()
+        response = read_review_command(prompt).strip()
         plt.close("all")
         command, _, argument = response.partition(" ")
         argument = argument.strip()

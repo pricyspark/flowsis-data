@@ -257,7 +257,10 @@ def test_cli_saves_refined_masks_in_original_coordinates(monkeypatch, tmp_path):
                 else:
                     assert image.size == (28, 28)
                     box = (3, 3, 25, 25)
-                output.append([candidate((image.height, image.width), box)])
+                output.append([replace(
+                    candidate((image.height, image.width), box),
+                    prompt=prompt, generator_prompt=prompt,
+                )])
             return output
 
     monkeypatch.setattr(annotate, "Sam3ImageBackend", Backend)
@@ -278,7 +281,7 @@ def test_cli_saves_refined_masks_in_original_coordinates(monkeypatch, tmp_path):
         "TRUE",
         "TRUE",
     ]
-    assert [call[1] for call in calls[-2:]] == ["iris scissors", "rongeur pliers"]
+    assert [call[1] for call in calls[-2:]] == ["scissors", "pliers"]
     assert all(not call[2] for call in calls)
 
 

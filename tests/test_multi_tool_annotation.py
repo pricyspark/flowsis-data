@@ -271,10 +271,6 @@ def test_high_iou_candidates_survive_until_review(monkeypatch, tmp_path):
         "show_candidates",
         lambda image, parts, key: displayed.append(len(parts)),
     )
-    monkeypatch.setattr(
-        annotate.MultiToolCanvas, "show",
-        lambda self, image, parts, key, tools: displayed.append(len(parts)),
-    )
     commands = iter(["g a 0", "g b 1", "order 12 13", "v 13 occluded", "x 1", "a"])
     monkeypatch.setattr("builtins.input", lambda _: next(commands))
     annotate.main()
