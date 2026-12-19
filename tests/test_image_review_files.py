@@ -117,6 +117,7 @@ def test_file_review_cli_saves_previews_and_accepts_derived_candidates(
     assert "Instance masks overlap" in output
     assert output.count("Mask candidates:") == 1
     assert output.count("Commands: p, g, click, box") == 1
+    assert "a=accept, s=skip" in output
     assert "\n\n" in output
     bundle = load_mask_bundle("data/masks/images/multi/pair.npz")
     assert bundle.identities == ("instance-15", "instance-47")
@@ -153,7 +154,10 @@ def test_file_review_cli_saves_previews_and_accepts_derived_candidates(
     assert not list(Path("data").glob("mask-review*"))
 
 
-def test_file_review_keeps_independent_click_candidates_and_refinements(tmp_path, monkeypatch):
+@pytest.mark.parametrize("exit_command, decision", [("q", "quit"), ("s", "skipped")])
+def test_file_review_keeps_independent_click_candidates_and_refinements(
+    tmp_path, monkeypatch, exit_command, decision
+):
     monkeypatch.setattr(image_review_files, "PREVIEW_SIZE", 160)
     image = Image.new("RGB", (20, 20), "gray")
     first = np.zeros((20, 20), dtype=np.bool_)
@@ -205,13 +209,14 @@ def test_file_review_keeps_independent_click_candidates_and_refinements(tmp_path
 
     result = run([
         "g 0 15", "click", "click", "refine candidate 2", "refine candidate 2 fine scissors",
-        "g 3 15", "refine 15 fine scissors", "q",
+        "g 3 15", "refine 15 fine scissors", exit_command,
     ], candidates)
-    assert result.decision == "quit"
+    assert result.decision == decision
     assert len(clicks) == 2
     assert len(list((directory / "assets/candidates").glob("002-*.png"))) == 1
     assert len(list((directory / "assets/candidates").glob("003-*.png"))) == 1
     assert "Refined: fine scissors" in (directory / "index.txt").read_text()
+    assert f"Decision: {decision}" in (directory / "index.txt").read_text()
     result = run(["undo", "redo", "g 1 47", "a"], [])
     assert result.decision == "accepted"
     assert result.selected[0].mask[8, 7]

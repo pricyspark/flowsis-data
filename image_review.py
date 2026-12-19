@@ -475,7 +475,10 @@ def review_image_instances(
                         "Group multiple pieces with comma-separated candidate numbers."
                     )
         if file_mode and not command_text:
-            print("Commands: p, g, click, box, refine, merge, subtract, a, undo, status, help, q.")
+            print(
+                "Commands: p, g, click, box, refine, merge, subtract, "
+                "a=accept, s=skip, undo, status, help, q=quit."
+            )
         if file_mode and command_text == "help":
             print(
                 "g INDEX TOOL_ID=assign; merge 0,2=combine candidates; "

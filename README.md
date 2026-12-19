@@ -924,6 +924,7 @@ The essential file-review commands use candidate numbers first for assignment.
 | `refine candidate 2 [TEXT]` | Refine candidate 2 using its generator text prompt or an explicit override, saving a new candidate. |
 | `refine 15 [TEXT]` | Rerun SAM3 on a padded crop of tool 15 using the assigned mask's generator text prompt, or an optional override. |
 | `a` | Accept the resolved, non-overlapping tool masks and exclude remaining unused candidates. |
+| `s` | Skip the current image, retaining its draft for later review, and continue to the next image. |
 | `p TEXT` | Generate more numbered candidates with another prompt. |
 | `undo` / `redo` | Restore the previous or next draft state. |
 | `status` | Show the complete current candidate and tool list. |
