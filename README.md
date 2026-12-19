@@ -194,6 +194,8 @@ file uses them. Shared/external caches are left intact. Metadata cannot be evict
 `remove` preserves removed local files in a recovery session and records explicit
 deletions; edit referring manifests as well before syncing. If a tracked local file
 simply disappears, sync stops and asks you to restore it or record remove/evict.
+Accepted image reviews and tool declarations with `--reopen` record the intentional
+removal of their draft checkpoints, which sync applies automatically.
 
 On first adoption, zero-byte manifest CSVs that replace populated tracked versions
 are treated as empty placeholders. The next successful pull or sync restores the

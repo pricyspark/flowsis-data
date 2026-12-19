@@ -69,6 +69,7 @@ def remove_or_evict(root: Path, targets: list[str], *, evict: bool) -> None:
             state["materialized"].keys()
             - observed.keys()
             - state["deletions"].keys()
+            - sync_data.retired_review_checkpoints(store, tracked, observed)
             - names
         )
         if missing_elsewhere:
@@ -134,13 +135,19 @@ def restore_removed(root: Path, targets: list[str]) -> None:
         }
         if not names:
             raise SyncError("No pending dataset removals match those targets.")
+        tracked = store.shared_index(state["pointer"].encode())
         observed = scan(store, state["materialized"])
-        if state["materialized"].keys() - observed.keys() - state["deletions"].keys():
+        if (
+            state["materialized"].keys()
+            - observed.keys()
+            - state["deletions"].keys()
+            - sync_data.retired_review_checkpoints(store, tracked, observed)
+        ):
             raise SyncError(
                 "Other downloaded files disappeared; resolve those before restoring removals."
             )
         files = {
-            **store.shared_index(state["pointer"].encode()),
+            **tracked,
             **{name: record["md5"] for name, record in observed.items()},
         }
         for name in names:

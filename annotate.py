@@ -1328,13 +1328,17 @@ def declare_instances(args: argparse.Namespace) -> None:
         manifest, images, args.object_manifest, [*objects, *additions]
     )
     extend_image_manifest(manifest)
+    for instance in additions:
+        review.append(
+            instance[IMAGE_ID_FIELD],
+            "pending",
+            action="declare",
+            instance=instance,
+            **({"discard_checkpoint": True} if args.reopen else {}),
+        )
     if args.reopen:
         for key in target_ids:
             state_path(args.review_log, key).unlink(missing_ok=True)
-    for instance in additions:
-        review.append(
-            instance[IMAGE_ID_FIELD], "pending", action="declare", instance=instance
-        )
     print(f"Declared tools {', '.join(tool_ids)} in {len(targets)} image(s).")
 
 

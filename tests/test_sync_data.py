@@ -503,6 +503,101 @@ def test_unexpected_missing_file_requires_explicit_remove(repositories):
     )
 
 
+def test_review_checkpoint_retirement_synchronizes_with_annotation(repositories):
+    import json
+
+    from dataset_commands import remove_or_evict
+    from image_review_state import state_path
+
+    root, other, remote = repositories
+    log = Path("image_review.jsonl")
+    keys = ("accepted", "reopened", "sparse", "rejected", "recreated", "stale")
+    checkpoints = {key: state_path(log, key) for key in keys}
+    history = [dict(key=key, decision="in_progress") for key in keys]
+    history.append(dict(key="stale", decision="accepted"))
+    for checkpoint in checkpoints.values():
+        path = other / "data" / checkpoint
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"saved draft")
+    publish(other, log.as_posix(), "".join(json.dumps(row) + "\n" for row in history))
+
+    sync_data.sync(
+        root,
+        None,
+        publish=False,
+        targets=[
+            f"data/{path}" for key, path in checkpoints.items() if key != "sparse"
+        ],
+    )
+    assert not (root / "data" / checkpoints["sparse"]).exists()
+    for key in ("accepted", "reopened", "rejected"):
+        (root / "data" / checkpoints[key]).unlink()
+    with (root / "data" / log).open("a") as stream:
+        for row in (
+            dict(key="accepted", decision="accepted"),
+            dict(
+                key="reopened", decision="pending", action="declare",
+                discard_checkpoint=True,
+            ),
+            dict(key="sparse", decision="accepted"),
+            dict(key="rejected", decision="rejected"),
+            dict(
+                key="recreated", decision="pending", action="declare",
+                discard_checkpoint=True,
+            ),
+        ):
+            stream.write(json.dumps(row) + "\n")
+    (root / "data" / checkpoints["recreated"]).write_bytes(b"new draft")
+
+    with pytest.raises(sync_data.SyncError, match=checkpoints["rejected"].name):
+        sync_data.sync(root, "Keep unfinished drafts")
+    (root / "data" / checkpoints["rejected"]).write_bytes(b"saved draft")
+    (root / "data" / checkpoints["stale"]).unlink()
+    with pytest.raises(sync_data.SyncError, match=checkpoints["stale"].name):
+        sync_data.sync(root, "Require a new retirement decision")
+    (root / "data" / checkpoints["stale"]).write_bytes(b"saved draft")
+    (root / "data/base.txt").unlink()
+    remove_or_evict(root, ["data/base.txt"], evict=False)
+    sync_data.sync(root, None, publish=False)
+    sync_data.sync(root, "Publish completed and reopened reviews")
+
+    files = sync_data.index(root / "data.dvc", root / ".dvc/cache")
+    assert "base.txt" not in files
+    for key in ("accepted", "reopened", "sparse"):
+        assert checkpoints[key].as_posix() not in files
+    for key in ("rejected", "recreated", "stale"):
+        assert checkpoints[key].as_posix() in files
+    assert (root / "data" / checkpoints["recreated"]).read_bytes() == b"new draft"
+    assert git(root, "rev-parse", "HEAD") == git(remote, "rev-parse", "main")
+
+
+def test_review_checkpoint_retirement_conflicts_with_remote_draft_edit(repositories):
+    from image_review_state import state_path
+
+    root, other, remote = repositories
+    log = Path("reviews/custom.jsonl")
+    checkpoint = state_path(log, "image")
+    draft = other / "data" / checkpoint
+    draft.parent.mkdir(parents=True)
+    draft.write_bytes(b"saved draft")
+    history = '{"key":"image","decision":"in_progress"}\n'
+    publish(other, log.as_posix(), history)
+    sync_data.sync(
+        root, None, publish=False, targets=[f"data/{log}", f"data/{checkpoint}"]
+    )
+    (root / "data" / checkpoint).unlink()
+    accepted = history + '{"key":"image","decision":"accepted"}\n'
+    (root / "data" / log).write_text(accepted)
+    publish(other, checkpoint.as_posix(), "incoming edit")
+    head = git(remote, "rev-parse", "main")
+
+    with pytest.raises(sync_data.Conflict, match="deleted on one side"):
+        sync_data.sync(root, "Publish annotation")
+    assert (root / "data" / log).read_text() == accepted
+    assert not (root / "data" / checkpoint).exists()
+    assert git(remote, "rev-parse", "main") == head
+
+
 def test_eviction_refuses_unpublished_edits(repositories):
     from dataset_commands import remove_or_evict
 

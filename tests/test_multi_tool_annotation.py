@@ -309,6 +309,9 @@ def test_declare_sample_preserves_metadata_and_reopen_clears_annotations(
     assert read_csv("image_object_manifest.csv")[0]["Instance ID"] == "a"
     log = annotate.ReviewLog(Path("image_review.jsonl"))
     log.append("image-1", "accepted")
+    draft = annotate.state_path(log.path, "image-1")
+    draft.parent.mkdir()
+    draft.write_bytes(b"saved draft")
     argv = [
         "annotate.py",
         "declare", "--data-dir", ".",
@@ -322,7 +325,10 @@ def test_declare_sample_preserves_metadata_and_reopen_clears_annotations(
         annotate.main()
     monkeypatch.setattr(sys, "argv", [*argv, "--reopen"])
     annotate.main()
-    assert not annotate.ReviewLog(Path("image_review.jsonl")).completed("image-1")
+    review = annotate.ReviewLog(log.path)
+    assert not review.completed("image-1")
+    assert review.decisions["image-1"]["discard_checkpoint"] is True
+    assert not draft.exists()
     assert len(read_csv("image_object_manifest.csv")) == 5
     assert read_csv("image_object_manifest.csv")[0]["Manufacturer"] == "Example Instruments"
 

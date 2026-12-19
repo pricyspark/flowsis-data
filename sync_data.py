@@ -49,6 +49,7 @@ from dataset_workspace import (
     within,
     write_json,
 )
+from image_review_state import state_path
 
 ROOT = Path(__file__).resolve().parent
 WRAPPER = ROOT / "dvc_gdrive_sync.py"
@@ -191,6 +192,68 @@ def new_session(root: Path) -> Path:
     return path
 
 
+def retired_review_checkpoints(
+    store: DatasetStore,
+    base: dict[str, str],
+    observed: dict[str, FileRecord],
+) -> set[str]:
+    """Recognize missing drafts retired by a new annotation decision."""
+    missing = base.keys() - observed.keys()
+    directories = {
+        path.parent
+        for name in missing
+        if (path := Path(name)).suffix == ".npz"
+        and path.parent.name.endswith("_state")
+    }
+    if not directories:
+        return set()
+
+    def decisions(digest: str | None) -> dict[str, list[dict[str, object]]] | None:
+        history: dict[str, list[dict[str, object]]] = {}
+        if digest is not None:
+            try:
+                for line in store.get(digest).read_text(encoding="utf-8").splitlines():
+                    if line.strip():
+                        record = json.loads(line)
+                        if not isinstance(record, dict) or not isinstance(
+                            key := record.get("key"), str
+                        ):
+                            return None
+                        history.setdefault(key, []).append(record)
+            except (UnicodeError, json.JSONDecodeError):
+                return None
+        return history
+
+    retired = set()
+    for name, file in observed.items():
+        log = Path(name)
+        previous = base.get(name)
+        if (
+            log.with_name(f"{log.stem}_state") not in directories
+            or file["md5"] == previous
+        ):
+            continue
+        before = decisions(previous)
+        after = decisions(file["md5"])
+        if before is None or after is None:
+            continue
+        for key, records in after.items():
+            previous_records = before.get(key, [])
+            record = records[-1]
+            if (
+                len(records) > len(previous_records)
+                and records[: len(previous_records)] == previous_records
+                and (
+                    record.get("decision") == "accepted"
+                    or record.get("discard_checkpoint") is True
+                )
+            ):
+                checkpoint = state_path(log, key).as_posix()
+                if checkpoint in missing:
+                    retired.add(checkpoint)
+    return retired
+
+
 def local_snapshot(
     store: DatasetStore,
     *,
@@ -206,12 +269,20 @@ def local_snapshot(
     base = store.shared_index(state["pointer"].encode())
     current = store.shared_index(pointer)
     observed = scan(store, state["materialized"])
-    missing = state["materialized"].keys() - observed.keys() - state["deletions"].keys()
+    retired = retired_review_checkpoints(store, base, observed)
+    missing = (
+        state["materialized"].keys()
+        - observed.keys()
+        - state["deletions"].keys()
+        - retired
+    )
     if missing:
         raise SyncError(
             f"Previously downloaded files disappeared, starting with {sorted(missing)[0]}. Use 'remove' for dataset deletion, 'evict' for local removal, or restore the files."
         )
     local = {**base, **{name: record["md5"] for name, record in observed.items()}}
+    for name in retired:
+        local.pop(name)
     placeholders: set[str] = set()
     if not managed:
         empty = hashlib.md5(b"").hexdigest()
