@@ -10,12 +10,14 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
-from image_review import Candidate
+from image_refinement import predict_in_crop, refine_tool
+from image_review import Candidate, legacy_text_prompt
 from image_ui import (
     candidate_color,
     collect_clicks,
     draw_tool_mask,
     read_review_command,
+    select_region,
 )
 from mask_cleanup import clean_mask, parse_cleanup
 from masks import mask2xywh
@@ -31,6 +33,8 @@ class SampleBackend(Protocol):
         image: Image.Image,
         points: list[tuple[float, float, int]],
         seed: NDArray[np.bool_] | None = None,
+        *,
+        box: tuple[float, float, float, float] | None = None,
     ) -> Candidate: ...
 
 
@@ -44,6 +48,75 @@ class SampleImage:
     selected: list[Candidate] = field(default_factory=list)
     ignored: set[int] = field(default_factory=set)
     before_cleanup: dict[int, Candidate] = field(default_factory=dict)
+    default_prompt: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.default_prompt = self.prompt
+
+
+def edit_single_tool(
+    image: Image.Image,
+    command: str,
+    argument: str,
+    current: Sequence[Candidate],
+    backend: SampleBackend,
+    *,
+    default_prompt: str,
+    normalize_prompt: Callable[[str], str],
+) -> list[Candidate] | None:
+    """Generate replacement masks for the image's sole tool."""
+
+    def predict_crop(crop: Image.Image, prompt: str) -> list[Candidate]:
+        return backend.predict([crop], [prompt])[0]
+
+    if command == "click":
+        if argument:
+            raise ValueError("Click prompting takes no mask number.")
+        blank = np.zeros((image.height, image.width), dtype=np.bool_)
+        points = collect_clicks(image, blank, [], "Tool point prompts")
+        if not points:
+            return None
+        predictions = [backend.spatial(image, points)]
+    elif command == "box":
+        prompt = normalize_prompt(argument) if argument else ""
+        bounds = select_region(
+            image, f"Crop prompt: {prompt}" if prompt else "SAM3 box prompt"
+        )
+        if bounds is None:
+            return None
+        predictions = (
+            predict_in_crop(image, bounds, prompt, predict_crop)
+            if prompt
+            else [backend.spatial(image, [], box=bounds)]
+        )
+    else:
+        if len(current) != 1 or not current[0].mask.any():
+            raise ValueError(
+                "Refinement requires exactly one nonempty tool mask. Resolve ambiguous masks first."
+            )
+        source = current[0]
+        prompt = normalize_prompt(
+            argument
+            or source.generator_prompt
+            or legacy_text_prompt(source.prompt)
+            or default_prompt
+        )
+        refined, message = refine_tool(image, source, prompt, predict_crop)
+        print(message)
+        if refined is None:
+            return None
+        predictions = [refined]
+
+    if any(
+        candidate.mask.shape != (image.height, image.width)
+        or candidate.mask.dtype != np.bool_
+        for candidate in predictions
+    ):
+        raise ValueError("SAM3 must return boolean full-image masks.")
+    predictions = [candidate for candidate in predictions if candidate.mask.any()]
+    if not predictions:
+        raise ValueError("SAM3 returned no masks; previous mask retained.")
+    return predictions
 
 
 def show_sample(
@@ -143,7 +216,7 @@ def review_sample(
                 "a=accept remaining unambiguous masks; a X [MASK]=accept image; "
                 "focus X=review image individually; "
                 "p TEXT=re-prompt pending images; p X TEXT=re-prompt image; "
-                "clicks X / draw X [MASK]=spatial prompts; "
+                "click X / box X [TEXT] / refine X [TEXT]; draw X [MASK]; "
                 "e X=empty; r [X]=reject; s [X]=skip; "
                 "i X [MASKS]=ignore; v X STATE [MASK]=visibility; "
                 "clean X [MASK] [OP SIZE] / unclean X [MASK]; q=quit"
@@ -152,7 +225,7 @@ def review_sample(
             show_sample(images, sample_id, focus)
             print(
                 f"Focused image {focus}: {images[focus].filepath}\n"
-                "a [MASK]=accept; p TEXT=re-prompt; clicks/draw [MASK]; "
+                "a [MASK]=accept; p TEXT=re-prompt; click; box [TEXT]; refine [TEXT]; draw [MASK]; "
                 "i [MASKS]=ignore; v STATE [MASK]; clean/unclean [MASK] [OP SIZE]; "
                 "e=empty; r=reject; s=skip; back=sample overview; q=quit"
             )
@@ -230,6 +303,29 @@ def review_sample(
                 prompt = normalize_prompt(rest)
                 candidates = backend.predict([item.image], [prompt])[0]
                 item.prompt = prompt
+            elif command in {"click", "box", "refine"}:
+                current = (
+                    item.selected
+                    if item.decision == "accepted"
+                    else [
+                        candidate
+                        for index, candidate in enumerate(item.candidates)
+                        if index not in item.ignored and candidate.mask.any()
+                    ]
+                )
+                replacement = edit_single_tool(
+                    item.image,
+                    command,
+                    rest,
+                    current,
+                    backend,
+                    default_prompt=item.default_prompt,
+                    normalize_prompt=normalize_prompt,
+                )
+                if replacement is None:
+                    continue
+                candidates = replacement
+                item.prompt = candidates[0].prompt
             elif command in {"clicks", "draw"}:
                 index = _candidate_index(item, rest) if rest else None
                 seed = (

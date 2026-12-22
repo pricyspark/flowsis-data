@@ -41,7 +41,7 @@ class Backend:
             for image, prompt in zip(images, prompts, strict=True)
         ]
 
-    def spatial(self, image, points, seed=None):
+    def spatial(self, image, points, seed=None, *, box=None):
         self.spatial_calls.append((image, points, seed))
         return candidate(image, "spatial")
 
@@ -150,6 +150,86 @@ def test_cancelled_and_failed_spatial_prompts_keep_previous_mask(monkeypatch):
     monkeypatch.setattr(backend, "spatial", fail)
     run_review(monkeypatch, items, ["clicks 0", "clicks 0", "a"], backend)
     assert items[0].selected[0] is original
+
+
+def test_focused_click_box_and_refine_replace_the_tool_mask(monkeypatch):
+    items = sample_images(2)
+    backend = Backend()
+    spatial_calls = []
+    bounds = (1, 1, 9, 9)
+    monkeypatch.setattr(sample_review, "collect_clicks", lambda *args: [(3, 2, 1)])
+    monkeypatch.setattr(sample_review, "select_region", lambda *args: bounds)
+
+    def spatial(image, points, seed=None, *, box=None):
+        spatial_calls.append((image, points, box))
+        return candidate(image, "SAM3 point prompts" if points else "SAM3 box prompt")
+
+    monkeypatch.setattr(backend, "spatial", spatial)
+    run_review(
+        monkeypatch,
+        items,
+        ["focus 1", "click", "box", "box Scissors", "refine", "a", "a"],
+        backend,
+        normalize_prompt=str.lower,
+    )
+    assert spatial_calls == [
+        (items[1].image, [(3, 2, 1)], None),
+        (items[1].image, [], bounds),
+    ]
+    assert backend.calls[0][0][0].size == (8, 8)
+    assert backend.calls[0][1] == ["scissors"]
+    assert backend.calls[1][1] == ["scissors"]
+    assert items[1].decision == "accepted"
+    assert len(items[1].selected) == 1
+    assert items[1].selected[0].mask.shape == (10, 13)
+
+
+def test_refine_uses_original_prompt_after_spatial_edit(monkeypatch):
+    items = sample_images(1)
+    backend = Backend()
+    monkeypatch.setattr(sample_review, "collect_clicks", lambda *args: [(3, 2, 1)])
+    monkeypatch.setattr(
+        backend, "spatial", lambda image, *_: candidate(image, "SAM3 point prompts")
+    )
+    run_review(monkeypatch, items, ["click 0", "refine 0", "a"], backend)
+    assert backend.calls[0][1] == ["scissors"]
+
+
+def test_box_cancellation_and_empty_crop_leave_mask_unchanged(monkeypatch):
+    items = sample_images(1)
+    original = items[0].candidates[0]
+    bounds = iter([None, (1, 1, 9, 9)])
+    monkeypatch.setattr(sample_review, "select_region", lambda *args: next(bounds))
+    backend = Backend()
+    monkeypatch.setattr(
+        backend, "predict", lambda images, prompts: [[] for _ in images]
+    )
+    run_review(monkeypatch, items, ["box 0", "box 0 scissors", "a"], backend)
+    assert items[0].selected[0] is original
+
+
+def test_individual_review_box_text_maps_to_full_image(monkeypatch):
+    image = Image.new("RGB", (12, 10))
+    monkeypatch.setattr(annotate, "show_candidates", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        sample_review, "select_region", lambda *args: (4, 2, 10, 8)
+    )
+    commands = iter(["box Scissors", "a"])
+    monkeypatch.setattr("builtins.input", lambda _: next(commands))
+    backend = Backend()
+    decision, selected, *_ = annotate.review_candidates(
+        image,
+        [],
+        key="image-test",
+        auto_accept=False,
+        backend=backend,
+        default_prompt="scissors",
+        normalize_prompt=str.lower,
+    )
+    assert decision == "accepted"
+    expected = np.zeros((10, 12), dtype=np.bool_)
+    expected[3:6, 6:9] = True
+    np.testing.assert_array_equal(selected[0].mask, expected)
 
 
 def test_preview_numbers_images_and_mask_candidates(monkeypatch):

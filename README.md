@@ -666,14 +666,22 @@ In the sample review prompt:
 - `a` accepts all remaining images when each has exactly one nonignored,
   nonempty candidate. Ambiguous or missing masks must be resolved first.
 - `a X [MASK]` accepts image X, selecting the numbered mask when needed.
-- `focus X` opens image X by itself. Use `p TEXT`, `clicks [MASK]`, `draw [MASK]`,
-  or cleanup commands without an image number while focused. `a [MASK]` accepts
+- `focus X` opens image X by itself. Use `p TEXT`, `click`, `box [TEXT]`,
+  `refine [TEXT]`, `draw [MASK]`, or cleanup commands without an image number while focused. `a [MASK]` accepts
   just that image and returns to the overview; `s` skips it. `back` returns to
   the overview without deciding. Image numbers stay the same.
 - `p TEXT` re-prompts pending images in the sample, preserving accepted images;
   `p X TEXT` explicitly re-prompts only image X, reopening it if already accepted.
-- `clicks X [MASK]` opens foreground/background clicks on image X, then runs SAM3.
-  `draw X [MASK]` traces a polygon prompt for SAM3 on that image. An optional mask
+- `click X` opens foreground/background point prompting and replaces image X's
+  mask with the result. `clicks X [MASK]` also supports an optional initial overlay.
+- `box X` draws a rectangle for a spatial box prompt. `box X TEXT` runs the
+  text prompt on the selected crop and maps the result to the original image.
+  When the text prompt returns several masks, choose the correct one on acceptance.
+- `refine X [TEXT]` reruns text segmentation on a padded crop of the current
+  tool mask, using its generator prompt or the original tool prompt unless
+  overridden. Refinement requires an unambiguous current mask and retains it if
+  refinement fails.
+- `draw X [MASK]` traces a polygon prompt for SAM3 on that image. An optional mask
   number selects the initial overlay (and initial polygon drawing).
 - `e X` explicitly accepts image X as empty. `r X` rejects it; `s X` skips it.
   Bare `r` or `s` applies to all remaining pending images.
@@ -687,6 +695,7 @@ In the sample review prompt:
 In the overview, every image-specific edit or spatial prompt requires an image
 number. Focused commands apply only to the focused image. Tile coordinates are
 only for display; clicks and drawings use original image pixels.
+For example, after `focus 2`, use `click`, `box`, `box scissors`, or `refine`.
 
 For individual images without a Sample ID, the terminal commands remain:
 
@@ -695,6 +704,7 @@ For individual images without a Sample ID, the terminal commands remain:
   candidate can be accepted; multiple selections do not implicitly merge masks.
 - `e` accepts an empty image; `r` rejects it; `s` skips it for later.
 - `p TEXT` reruns segmentation with another prompt.
+- `click`, `box [TEXT]`, and `refine [TEXT]` work as in focused sample review.
 - `i 0,2` marks ignore regions; `v partial 0` sets the mask's visibility
   (`clear`, `partial`, or `severe`).
 - `clean` optionally removes tiny holes and specks from the sole candidate;

@@ -4,7 +4,7 @@ import argparse
 import hashlib
 import json
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from itertools import zip_longest
 from pathlib import Path
@@ -47,7 +47,12 @@ from image_ui import (
     show_tool_review,
 )
 from image_spatial import Sam3SpatialBackend
-from image_sample_review import SampleImage, review_sample
+from image_sample_review import (
+    SampleBackend,
+    SampleImage,
+    edit_single_tool,
+    review_sample,
+)
 from image_review_state import ReviewHistory, state_path
 from image_review_files import SavedImageReview, single_tool_references
 
@@ -251,6 +256,9 @@ def review_candidates(
     auto_accept: bool,
     allow_occluded: bool = False,
     review_log: ReviewLog | None = None,
+    backend: SampleBackend | None = None,
+    default_prompt: str = "",
+    normalize_prompt: Callable[[str], str] = str,
 ) -> tuple[str, list[Candidate], list[Candidate], str | None, str]:
     """Return decision, selected/ignored candidates, new prompt, and visibility."""
     import matplotlib.pyplot as plt
@@ -283,6 +291,7 @@ def review_candidates(
             "p TEXT=re-prompt, i [0,2]=mark ignore regions, "
             "v STATE [0,2]=set visibility, "
             "clean [INDEX] [OP SIZE]=optional cleanup, unclean [INDEX]=undo cleanup, "
+            + ("click; box [TEXT]; refine [TEXT]; " if backend is not None else "")
             + ("o [0,2]=retain occluded tracks, " if allow_occluded else "")
             + "q=quit"
         )
@@ -290,6 +299,30 @@ def review_candidates(
         plt.close("all")
         command, _, argument = response.partition(" ")
         try:
+            if backend is not None and command in {"click", "box", "refine"}:
+                current = [
+                    replace(candidate, visibility=visibility_by_index[index])
+                    for index, candidate in enumerate(candidates)
+                    if index not in ignored_indices and candidate.mask.any()
+                ]
+                replacement = edit_single_tool(
+                    image,
+                    command,
+                    argument.strip(),
+                    current,
+                    backend,
+                    default_prompt=default_prompt,
+                    normalize_prompt=normalize_prompt,
+                )
+                if replacement is not None:
+                    candidates = replacement
+                    before_cleanup.clear()
+                    ignored_indices.clear()
+                    visibility_by_index = {
+                        index: candidate.visibility
+                        for index, candidate in enumerate(candidates)
+                    }
+                continue
             if command in {"clean", "unclean"}:
                 parts = argument.split()
                 if parts and parts[0].isdigit():
@@ -1026,6 +1059,9 @@ def annotate_images(args: argparse.Namespace) -> None:
                     key=key,
                     auto_accept=args.auto_accept,
                     review_log=review,
+                    backend=backend,
+                    default_prompt=prompts[0],
+                    normalize_prompt=lambda text: normalize_tool_name(text, aliases),
                 )
                 if decision != "reprompt":
                     break
@@ -1101,6 +1137,7 @@ def annotate_images(args: argparse.Namespace) -> None:
                 )
                 instances = result.instances
             elif decision == "accepted" and selected:
+                active_prompt = selected[0].prompt
                 selected = [replace(selected[0], identity=instances[0]["Instance ID"])]
             backend.refine_crop = False if multi_batch else original_refine
             if decision == "quit":
