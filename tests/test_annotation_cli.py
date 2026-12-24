@@ -568,6 +568,14 @@ def test_tool_filters_are_mutually_exclusive():
     assert error.value.code == 2
 
 
+def test_multi_tool_review_mode_defaults_to_files():
+    assert annotate.parse_args(["images", "--multi-tool"]).file_review
+    assert annotate.parse_args(["images", "--file-review"]).file_review
+    assert not annotate.parse_args(["images", "--live-review"]).file_review
+    with pytest.raises(SystemExit):
+        annotate.parse_args(["images", "--file-review", "--live-review"])
+
+
 @pytest.mark.parametrize("tool_filter, count", [("--multi-tool", 1), ("--single-tool", 2)])
 def test_tool_filter_with_no_matches_does_not_load_model(
     tmp_path, monkeypatch, capsys, tool_filter, count

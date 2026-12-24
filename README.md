@@ -674,8 +674,9 @@ In the sample review prompt:
   `p X TEXT` explicitly re-prompts only image X, reopening it if already accepted.
 - `click X` opens foreground/background point prompting and replaces image X's
   mask with the result. `clicks X [MASK]` also supports an optional initial overlay.
-- `box X` draws a rectangle for a spatial box prompt. `box X TEXT` runs the
-  text prompt on the selected crop and maps the result to the original image.
+- `box X` draws a rectangle for a spatial box prompt on a padded crop.
+  `box X TEXT` runs the text prompt on the selected crop. Both map the result
+  to the original image.
   When the text prompt returns several masks, choose the correct one on acceptance.
 - `refine X [TEXT]` reruns text segmentation on a padded crop of the current
   tool mask, using its generator prompt or the original tool prompt unless
@@ -863,8 +864,7 @@ masks, use the explicit per-tool crop refinement described below.
 Predictions may overlap, but accepted instance masks must not share pixels.
 Resolve any remaining overlaps after corrections using the ordering step below.
 
-Multi-tool review uses Matplotlib previews with an overview and one crop panel
-per tool, and terminal commands:
+Multi-tool review defaults to saved PNG previews and terminal commands:
 
 ```shell
 python annotate.py images --multi-tool
@@ -886,12 +886,12 @@ their normal mask bundles and manifest records; their draft is removed after
 saving an accepted review. Older JSONL logs alone cannot
 restore edits made before mask checkpoints were introduced.
 
-#### Saved-file multi-tool review
+#### Saved-file multi-tool review (default)
 
-To review saved PNGs with terminal commands, enable the file-based reviewer.
+To review saved PNGs with terminal commands, run:
 
 ```bash
-python annotate.py images --multi-tool --file-review
+python annotate.py images --multi-tool
 ```
 
 The terminal prints the preview directory for the current image. By default it
@@ -928,8 +928,11 @@ The essential file-review commands use candidate numbers first for assignment.
 | `g 0 15` | Assign candidate 0 to Tool ID 15. `g 0,2 15` groups fragments. |
 | `merge 0,2` | Create a new candidate from the union of masks 0 and 2. |
 | `subtract 0 2,3` | Create a new candidate from mask 0 after removing the pixels of masks 2 and 3. |
+| `erase-box 0` | Draw a rectangle on candidate 0's mask overlay and create a new candidate with its pixels inside the rectangle erased. |
+| `erase-box tool 15` | Erase a rectangle from the current assigned mask of tool 15, including any refinement, and create a new candidate. |
+| `fill-box 0` / `fill-box tool 15` | Draw a rectangle and create a new candidate with every pixel inside it filled, using a candidate or the current assigned tool mask. |
 | `click` | Open point prompting and create a new unassigned candidate. |
-| `box` | Draw a rectangle and create a candidate using a SAM3 spatial box prompt. |
+| `box` | Draw a rectangle and create a candidate using a SAM3 spatial box prompt on a padded crop. |
 | `box scissors` | Draw a crop and run the `scissors` text prompt within it, saving every returned mask as an unassigned candidate. |
 | `refine candidate 2 [TEXT]` | Refine candidate 2 using its generator text prompt or an explicit override, saving a new candidate. |
 | `refine 15 [TEXT]` | Rerun SAM3 on a padded crop of tool 15 using the assigned mask's generator text prompt, or an optional override. |
@@ -940,7 +943,7 @@ The essential file-review commands use candidate numbers first for assignment.
 | `status` | Show the complete current candidate and tool list. |
 | `help` / `help all` | Show the common commands or the complete command list. |
 
-Click, box, merge, subtract, and candidate refinement create unassigned masks.
+Click, box, merge, subtract, erase-box, fill-box, and candidate refinement create unassigned masks.
 Inspect the newly numbered candidate before assigning it with `g`. Candidate
 refinement requires an explicit text prompt if the source candidate has no text
 generator or assigned Tool ID. Refinement chooses a crop prediction by its
@@ -949,10 +952,30 @@ result is ambiguous, poorly matched, or clipped. Compare the updated tool panel
 with the previous revision and use `undo` or `restore TOOL_ID` if needed.
 
 For `box [TEXT]`, drag the rectangle around the target and press Enter to run
-segmentation, or Esc to cancel. Bare `box` passes the selected rectangle to
-SAM3 as a spatial box prompt. With text, SAM3 only sees the selected crop;
-pixels outside it are empty in the generated candidates. Use `status` to
+segmentation, or Esc to cancel. Bare `box` crops around the selected rectangle
+with 20% padding relative to its longer side and passes the translated box
+coordinates to SAM3. The crop expands if the resulting mask touches an interior
+crop edge, falling back to the full image if needed. With text, SAM3 sees the
+selected crop directly. All generated masks map back to the original image
+dimensions. Use `status` to
 redisplay detailed candidate information during a review.
+
+To remove an isolated cluster of unwanted pixels, use `erase-box INDEX`, drag
+a rectangle around the cluster in the mask overlay, and press Enter. Esc cancels
+the selection. Every mask pixel inside the rectangle is removed at the original
+image resolution, without running SAM3. The terminal reports the new candidate
+number and how many pixels were removed. Inspect the result and assign it with
+`g NEW_INDEX TOOL_ID`. Repeat using the new candidate number if more clusters
+need removal. `erase-box tool TOOL_ID` uses the current tool mask after any
+refinement or cleanup. The operation rejects rectangles that remove no pixels
+or would erase the entire mask, and supports `undo` and `redo`.
+
+Use `fill-box INDEX` to patch a hole by drawing a rectangle around it. Every
+pixel inside the rectangle becomes foreground in the new candidate, including
+pixels that were previously empty. `fill-box tool TOOL_ID` starts from the
+current assigned tool mask. Inspect and assign the new candidate with `g`.
+The command reports how many pixels were added, rejects rectangles already
+completely filled, and supports `undo` and `redo`.
 
 The file reviewer shares the normal checkpoint and annotation formats, so an
 unfinished image can also be resumed in the live-preview reviewer. Reopening a
@@ -976,7 +999,16 @@ crossing decisions.
 Enter `undo` or `redo` to navigate the bounded history, which also survives
 reopening a draft.
 
-The explicit assignment interface below is used **only for multi-tool images**.
+#### Live-preview multi-tool review (opt-in)
+
+To use the original Matplotlib overview and crop panels with terminal commands:
+
+```shell
+python annotate.py images --multi-tool --live-review
+```
+
+The explicit assignment interface below describes the live reviewer. The saved-file
+reviewer uses the candidate-first assignment and candidate creation commands above.
 Single-tool images always use the simpler reviewer described above, including
 when the model predicts several alternative masks or returns no predictions.
 
@@ -1335,6 +1367,8 @@ These controls currently apply to image review.
 | `polygon TOOL_ID` | Draw a coarse mask prompt and let SAM3 generate the boundary; follow with `click TOOL_ID` for corrections. |
 | `draw TOOL_ID` | Trace/edit visible mask pixels using additive and subtractive polygons; automatically assign the saved result. |
 | `subtract TOOL_ID BASE_INDEX OTHER_TOOL_IDS` | Assign the source candidate minus one or more other tools' current masks; separate the other Tool IDs with commas. |
+| `erase-box INDEX` / `erase-box tool TOOL_ID` | Create a new candidate by erasing the pixels within a drawn rectangle from a candidate or current assigned tool mask. |
+| `fill-box INDEX` / `fill-box tool TOOL_ID` | Create a new candidate by filling a drawn rectangle in a candidate or current assigned tool mask. |
 | `clean TOOL_ID [OPERATION [SIZE]]` | Optionally clean the current tool mask; inspect its preview before accepting. |
 | `unclean TOOL_ID` | Undo all cleanup for this tool, preserving its crop refinement and assignment. |
 | `refine TOOL_ID [TEXT]` / `refine all` | Refine assigned tools using crops of the original image; inspect the updated panels. |

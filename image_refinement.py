@@ -1,7 +1,8 @@
-"""Text segmentation on image crops and refinement of assigned tool masks."""
+"""Segmentation on image crops and refinement of assigned tool masks."""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -16,6 +17,21 @@ if TYPE_CHECKING:
     from image_review import Candidate
 
 
+def padded_crop(
+    box: tuple[float, float, float, float],
+    shape: tuple[int, int],
+    padding: float,
+) -> tuple[int, int, int, int]:
+    left, top, right, bottom = box
+    margin = max(1, math.ceil(padding * max(right - left, bottom - top)))
+    return (
+        max(0, math.floor(left) - margin),
+        max(0, math.floor(top) - margin),
+        min(shape[1], math.ceil(right) + margin),
+        min(shape[0], math.ceil(bottom) + margin),
+    )
+
+
 def tool_crop(
     mask: NDArray[np.bool_], padding: float = 0.2
 ) -> tuple[int, int, int, int]:
@@ -23,13 +39,62 @@ def tool_crop(
     if box is None:
         raise ValueError("Assign a nonempty mask before refining this tool.")
     x, y, width, height = box
-    margin = max(1, int(np.ceil(padding * max(width, height))))
-    return (
-        max(0, x - margin),
-        max(0, y - margin),
-        min(mask.shape[1], x + width + margin),
-        min(mask.shape[0], y + height + margin),
+    return padded_crop(
+        (x, y, x + width, y + height), (mask.shape[0], mask.shape[1]), padding
     )
+
+
+def touches_crop_edge(
+    mask: NDArray[np.bool_], bounds: tuple[int, int, int, int], shape: tuple[int, int]
+) -> bool:
+    left, top, right, bottom = bounds
+    return bool(
+        (left > 0 and mask[:, 0].any())
+        or (top > 0 and mask[0, :].any())
+        or (right < shape[1] and mask[:, -1].any())
+        or (bottom < shape[0] and mask[-1, :].any())
+    )
+
+
+def predict_box_in_crop(
+    image: Image.Image,
+    box: tuple[float, float, float, float],
+    predict: Callable[[Image.Image, tuple[float, float, float, float]], Candidate],
+) -> Candidate:
+    """Run a spatial box prompt on a padded crop, expanding if the mask is clipped."""
+    x1, y1, x2, y2 = box
+    if not all(math.isfinite(value) for value in box) or not (
+        0 <= x1 < x2 <= image.width and 0 <= y1 < y2 <= image.height
+    ):
+        raise ValueError("Box must have ordered corners inside the image.")
+
+    shape = image.height, image.width
+    full_bounds = (0, 0, image.width, image.height)
+    previous_bounds = None
+    for padding in (0.2, 0.4, 0.8):
+        bounds = padded_crop(box, shape, padding)
+        if bounds == full_bounds:
+            break
+        if bounds == previous_bounds:
+            continue
+        previous_bounds = bounds
+        left, top, right, bottom = bounds
+        crop = image.crop(bounds)
+        candidate = predict(crop, (x1 - left, y1 - top, x2 - left, y2 - top))
+        if (
+            candidate.mask.shape != (crop.height, crop.width)
+            or candidate.mask.dtype != np.bool_
+        ):
+            raise ValueError(
+                "Crop prediction must be a boolean mask matching the selected crop."
+            )
+        if touches_crop_edge(candidate.mask, bounds, shape):
+            continue
+        mask = np.zeros(shape, dtype=np.bool_)
+        mask[top:bottom, left:right] = candidate.mask
+        return replace(candidate, mask=mask)
+
+    return predict(image, box)
 
 
 def predict_in_crop(
@@ -98,13 +163,7 @@ def refine_tool(
             )
         candidate = ranked[0][2]
         mask = candidate.mask
-        clipped = (
-            (left > 0 and mask[:, 0].any())
-            or (top > 0 and mask[0, :].any())
-            or (right < image.width and mask[:, -1].any())
-            or (bottom < image.height and mask[-1, :].any())
-        )
-        if clipped:
+        if touches_crop_edge(mask, bounds, (image.height, image.width)):
             continue
         full_mask = np.zeros_like(seed.mask)
         full_mask[top:bottom, left:right] = mask

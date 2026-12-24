@@ -1,4 +1,4 @@
-"""Explicit image-instance assignment in the Matplotlib/terminal reviewer."""
+"""Explicit image-instance assignment in the saved-file and live reviewers."""
 
 from __future__ import annotations
 
@@ -476,13 +476,15 @@ def review_image_instances(
                     )
         if file_mode and not command_text:
             print(
-                "Commands: p, g, click, box, refine, merge, subtract, "
+                "Commands: p, g, click, box, refine, merge, subtract, erase-box, fill-box, "
                 "a=accept, s=skip, undo, status, help, q=quit."
             )
         if file_mode and command_text == "help":
             print(
                 "g INDEX TOOL_ID=assign; merge 0,2=combine candidates; "
                 "subtract BASE_INDEX 1,2=subtract candidate masks; "
+                "erase-box INDEX|tool TOOL_ID=erase pixels in a drawn rectangle; "
+                "fill-box INDEX|tool TOOL_ID=fill pixels in a drawn rectangle; "
                 "click=create candidate; box [TEXT]=create crop candidates; "
                 "refine candidate INDEX [TEXT]=new refined candidate; "
                 "refine TOOL_ID [TEXT]|all=refine assigned masks; a=accept; "
@@ -499,10 +501,10 @@ def review_image_instances(
                 "subtract TOOL_ID BASE_INDEX OTHER_TOOL_IDS=derive remainder; "
             )
             spatial_help = (
-                "click=create candidate; box [TEXT]=spatial or crop text candidate; "
+                "click=create candidate; box [TEXT]=spatial or text prompt on crop; "
                 if file_mode else
                 "click TOOL_ID [new|INDEX|reset]=revise/new SAM3 points; "
-                "box TOOL_ID [TEXT]=text prompt in a drawn crop; box TOOL_ID L T R B=spatial box prompt; "
+                "box TOOL_ID [TEXT]=text prompt in a drawn crop; box TOOL_ID L T R B=spatial box prompt on crop; "
             )
             print(
                 assignment_help
@@ -511,6 +513,8 @@ def review_image_instances(
                 + spatial_help
                 + "polygon TOOL_ID=SAM3 polygon prompt; "
                 "draw TOOL_ID=trace/edit a mask; "
+                "erase-box INDEX|tool TOOL_ID=create candidate with rectangle erased; "
+                "fill-box INDEX|tool TOOL_ID=create candidate with rectangle filled; "
                 "clean TOOL_ID [OP SIZE]=optional cleanup; unclean TOOL_ID=undo cleanup; "
                 "refine candidate INDEX [TEXT]=new refined candidate; "
                 "refine TOOL_ID [TEXT]|all=crop refinement; restore TOOL_ID|all=original mask; "
@@ -610,6 +614,75 @@ def review_image_instances(
                 )
                 record("box_candidate")
                 print(f"Created candidates {added}." if added else "No masks returned.")
+                continue
+            if command in {"erase-box", "fill-box"}:
+                fill = command == "fill-box"
+                action = command.replace("-", "_")
+                edit = "filled in" if fill else "erased from"
+                if collect_box is None:
+                    raise ValueError("Interactive rectangle selection is unavailable.")
+                target, _, tool_id = argument.partition(" ")
+                if target == "tool":
+                    row = find_tool(state, tool_id.strip())
+                    source = assigned_candidate(row)
+                    description = f"tool {row['Tool ID']}"
+                else:
+                    values = indices(argument)
+                    if len(values) != 1:
+                        raise ValueError(f"Use {command} INDEX or {command} tool TOOL_ID.")
+                    index = values[0]
+                    source = state.candidates[index]
+                    description = f"candidate {index}"
+                if not source.mask.any():
+                    raise ValueError("Choose a nonempty mask.")
+                rgb = image.convert("RGB")
+                tint = Image.blend(rgb, Image.new("RGB", rgb.size, "#20e080"), 0.45)
+                overlay = Image.composite(tint, rgb, Image.fromarray(source.mask))
+                title = (
+                    f"Fill pixels in {description}"
+                    if fill else f"Erase pixels from {description}"
+                )
+                box = collect_box(overlay, title)
+                if box is None:
+                    continue
+                left, top, right, bottom = box
+                if not (
+                    0 <= left < right <= image.width
+                    and 0 <= top < bottom <= image.height
+                ):
+                    raise ValueError("Choose a nonempty rectangle inside the image.")
+                mask = source.mask.copy()
+                region = mask[top:bottom, left:right]
+                changed = int(np.count_nonzero(region != fill))
+                if not changed:
+                    raise ValueError(
+                        "The rectangle is already filled."
+                        if fill else "The rectangle contains no selected-mask pixels."
+                    )
+                region[:] = fill
+                if not mask.any():
+                    raise ValueError("Erasing this rectangle would leave an empty mask.")
+                (index,) = append_candidates(
+                    [
+                        replace(
+                            source,
+                            mask=mask,
+                            prompt=f"candidate with box {edit} {description}",
+                        )
+                    ],
+                    generated=True,
+                )
+                log(
+                    key, "in_progress", action=action, source=description,
+                    bounds=box, candidate_index=index,
+                    added_pixels=changed if fill else 0,
+                    removed_pixels=0 if fill else changed,
+                )
+                record(action)
+                print(
+                    f"Created candidate {index} with {changed} pixels {'added' if fill else 'removed'}. "
+                    "Inspect and assign it with g."
+                )
                 continue
             if command == "refine" and argument.split(maxsplit=1)[:1] == ["candidate"]:
                 _, _, rest = argument.partition(" ")

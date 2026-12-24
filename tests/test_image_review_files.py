@@ -112,7 +112,7 @@ def test_file_review_cli_saves_previews_and_accepts_derived_candidates(
         return next(commands)
 
     monkeypatch.setattr("builtins.input", read)
-    annotate.annotate_images(annotate.parse_args(["images", "--multi-tool", "--file-review"]))
+    annotate.annotate_images(annotate.parse_args(["images", "--multi-tool"]))
     output = capsys.readouterr().out
     assert "Instance masks overlap" in output
     assert output.count("Mask candidates:") == 1
@@ -290,6 +290,76 @@ def test_drawn_box_runs_text_prediction_only_inside_crop(tmp_path, monkeypatch):
     np.testing.assert_array_equal(result.selected[1].mask, expected)
     assert history.current.assignments["instance-47"] == [4]
     assert "4: forceps | score 0.900 | tool 47" in (directory / "index.txt").read_text()
+
+
+@pytest.mark.parametrize("target", ["2", "tool 15"])
+@pytest.mark.parametrize("fill", [False, True])
+def test_rectangle_edits_refined_mask_pixels(tmp_path, monkeypatch, target, fill):
+    monkeypatch.setattr(image_review_files, "PREVIEW_SIZE", 120)
+    image = Image.new("RGB", (20, 20), "gray")
+    first = np.zeros((20, 20), dtype=np.bool_)
+    second = first.copy()
+    first[2:8, 2:8] = True
+    second[11:17, 11:17] = True
+    refined = first.copy()
+    if fill:
+        refined[4:6, 4:6] = False
+        bounds = [None, (2, 2, 4, 4), (-1, 0, 1, 1), (3, 3, 7, 7)]
+    else:
+        refined[12:14, 12:14] = True
+        bounds = [None, (0, 0, 1, 1), (0, 0, 20, 20), (11, 11, 15, 15)]
+    initial = [Candidate(mask, .9, "scissors", str(index)) for index, mask in enumerate((first, second))]
+    history = ReviewHistory(tmp_path / "draft.npz", "same")
+    boxes = iter(bounds)
+    records = []
+
+    def collect(overlay, title):
+        assert overlay.size == image.size
+        assert overlay.getpixel((2, 2)) != image.getpixel((2, 2))
+        if fill:
+            assert overlay.getpixel((4, 4)) == image.getpixel((4, 4))
+        else:
+            assert overlay.getpixel((12, 12)) != image.getpixel((12, 12))
+        return next(boxes)
+
+    def refine(source, prompt):
+        return Candidate(refined, .95, prompt, source.identity), "refined"
+
+    setup = ["g 0 15", "g 1 47", "refine 15" if target == "tool 15" else "refine candidate 0"]
+    new_index = 2 if target == "tool 15" else 3
+    edit = f"{'fill-box' if fill else 'erase-box'} {target}"
+    commands = iter([*setup, edit, edit, edit, edit, "undo", "redo", f"g {new_index} 15", "a"])
+
+    def read(_):
+        command = next(commands)
+        if command == "redo":
+            assert len(history.current.candidates) == new_index
+        if command == f"g {new_index} 15":
+            np.testing.assert_array_equal(history.current.candidates[new_index].mask, first)
+        return command
+
+    monkeypatch.setattr("builtins.input", read)
+    result = review_image_instances(
+        image, initial, declared_tools(), key="image-1",
+        show=lambda *_: pytest.fail("Unexpected preview window"),
+        predict=lambda _: pytest.fail("Unexpected model prediction"),
+        log=lambda *args, **kwargs: records.append(kwargs),
+        collect_box=collect, refine=refine, history=history,
+        saved_review=SavedImageReview(tmp_path / "previews", image, "pair", ["scissors"]),
+    )
+    assert result.decision == "accepted"
+    np.testing.assert_array_equal(result.selected[0].mask, first)
+    np.testing.assert_array_equal(result.selected[1].mask, second)
+    draft = ReviewHistory(tmp_path / "draft.npz", "same").current
+    assert draft.assignments["instance-15"] == [new_index]
+    assert len(draft.candidates) == new_index + 1
+    assert draft.candidates[new_index].generator_prompt == "scissors"
+    assert draft.candidates[new_index].score == .95
+    if target == "2":
+        np.testing.assert_array_equal(draft.candidates[2].mask, refined)
+    count_field = "added_pixels" if fill else "removed_pixels"
+    assert len([record for record in records if record.get(count_field) == 4]) == 1
+    assert sum(record.get("action") == "command_failed" for record in records) == 2
 
 
 @pytest.mark.parametrize("key, expected", [("enter", (2, 3, 9, 10)), ("escape", None)])

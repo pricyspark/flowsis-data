@@ -241,7 +241,7 @@ def test_cli_saves_drawn_and_subtracted_masks_with_stable_tool_identity(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
         sys, "argv",
-        ["annotate.py", "images", "--data-dir", ".", "--multi-tool"],
+        ["annotate.py", "images", "--data-dir", ".", "--multi-tool", "--live-review"],
     )
     Path("images/multi").mkdir(parents=True)
     Image.new("RGB", (120, 100)).save("images/multi/tools.png")

@@ -265,7 +265,7 @@ def test_cli_saves_refined_masks_in_original_coordinates(monkeypatch, tmp_path):
 
     monkeypatch.setattr(annotate, "Sam3ImageBackend", Backend)
     monkeypatch.setattr(annotate, "show_tool_review", lambda *_: None)
-    commands = iter(["g 0 0", "g 3 1", "refine all", "a"])
+    commands = iter(["g 0 0", "g 1 3", "refine all", "a"])
     monkeypatch.setattr("builtins.input", lambda _: next(commands))
     annotate.main()
     bundle = load_mask_bundle("masks/images/multi/tools.npz")

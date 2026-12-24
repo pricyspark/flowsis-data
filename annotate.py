@@ -36,7 +36,7 @@ from annotations import (
 from masks import mask2xywh, save_mask_bundle
 from mask_cleanup import clean_mask, parse_cleanup
 from image_review import Candidate, legacy_text_prompt, review_image_instances
-from image_refinement import refine_tool
+from image_refinement import predict_box_in_crop, refine_tool
 from image_ui import (
     candidate_color,
     collect_clicks,
@@ -515,7 +515,14 @@ class Sam3ImageBackend:
             self._spatial_active = True
         if self._spatial_backend is None:
             self._spatial_backend = Sam3SpatialBackend(self.model_name, self.device)
-        return self._spatial_backend.segment(image, points, seed, box=box)
+        spatial_backend = self._spatial_backend
+        if box is not None and not points and seed is None:
+            return predict_box_in_crop(
+                image,
+                box,
+                lambda crop, local_box: spatial_backend.segment(crop, [], box=local_box),
+            )
+        return spatial_backend.segment(image, points, seed, box=box)
 
     def predict(
         self, images: Sequence[Image.Image], prompts: Sequence[str]
@@ -1445,10 +1452,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     images.add_argument("--mask-dir", type=Path, default=Path("masks/images"))
     images.add_argument("--review-log", type=Path, default=Path("image_review.jsonl"))
-    images.add_argument(
+    review_mode = images.add_mutually_exclusive_group()
+    review_mode.add_argument(
         "--file-review",
         action="store_true",
-        help="Use saved PNG previews and terminal commands for multi-tool review.",
+        default=True,
+        help="Use saved PNG previews and terminal commands for multi-tool review (default).",
+    )
+    review_mode.add_argument(
+        "--live-review",
+        dest="file_review",
+        action="store_false",
+        help="Use live Matplotlib previews and the original multi-tool review commands.",
     )
     images.add_argument(
         "--review-preview-dir",

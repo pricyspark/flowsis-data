@@ -180,7 +180,7 @@ def test_cli_saves_ordered_tools_and_resumes(monkeypatch, tmp_path):
         tmp_path,
         [instance("a", "12"), instance("b", "13"), instance("c", "14", "forceps")],
     )
-    monkeypatch.setattr(sys, "argv", ["annotate.py", "images", "--data-dir", "."])
+    monkeypatch.setattr(sys, "argv", ["annotate.py", "images", "--data-dir", ".", "--live-review"])
     prompts_seen = []
 
     class Backend:
@@ -251,7 +251,7 @@ def test_unsafe_automatic_multi_tool_modes_fail_before_model_load(
 def test_high_iou_candidates_survive_until_review(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     setup_manifest(tmp_path, [instance("a", "12"), instance("b", "13")])
-    monkeypatch.setattr(sys, "argv", ["annotate.py", "images", "--data-dir", "."])
+    monkeypatch.setattr(sys, "argv", ["annotate.py", "images", "--data-dir", ".", "--live-review"])
     mask = candidates()[0].mask
 
     class Backend:

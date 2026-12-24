@@ -179,6 +179,75 @@ def test_switching_prompt_modes_offloads_the_other_model(monkeypatch):
     assert instance.model.moves == ["cpu", "cpu"]
 
 
+@pytest.mark.parametrize(
+    "box, crop_bounds, local_box",
+    [
+        ((30, 20, 50, 35), (26, 16, 54, 39), (4, 4, 24, 19)),
+        ((0, 0, 20, 10), (0, 0, 24, 14), (0, 0, 20, 10)),
+        ((30.5, 20.5, 50.5, 35.5), (26, 16, 55, 40), (4.5, 4.5, 24.5, 19.5)),
+        ((0, 0, 100, 80), (0, 0, 100, 80), (0, 0, 100, 80)),
+    ],
+)
+def test_image_box_prompt_crops_and_restores_original_coordinates(
+    monkeypatch, box, crop_bounds, local_box
+):
+    instance = object.__new__(Sam3ImageBackend)
+    instance._spatial_backend = backend()
+    instance._spatial_active = True
+    image = Image.fromarray(np.arange(80 * 100, dtype=np.uint8).reshape(80, 100))
+    calls = []
+
+    def segment(crop, points, seed=None, *, box=None):
+        assert not points and seed is None
+        calls.append(box)
+        np.testing.assert_array_equal(crop, image.crop(crop_bounds))
+        left, top, right, bottom = map(int, box)
+        mask = np.zeros((crop.height, crop.width), dtype=np.bool_)
+        mask[top:bottom, left:right] = True
+        return Candidate(mask, .9, "SAM3 box prompt", "spatial")
+
+    monkeypatch.setattr(instance._spatial_backend, "segment", segment)
+    result = instance.spatial(image, [], box=box)
+    assert calls == [local_box]
+    assert result.score == .9
+    left, top, right, bottom = map(int, box)
+    expected = np.zeros((80, 100), dtype=np.bool_)
+    expected[top:bottom, left:right] = True
+    np.testing.assert_array_equal(result.mask, expected)
+
+
+@pytest.mark.parametrize("resolve_after_expansion", [True, False])
+def test_image_box_prompt_expands_crop_when_mask_touches_interior_edge(
+    monkeypatch, resolve_after_expansion
+):
+    instance = object.__new__(Sam3ImageBackend)
+    instance._spatial_backend = backend()
+    instance._spatial_active = True
+    image = Image.new("RGB", (100, 80))
+    calls = []
+
+    def segment(crop, points, seed=None, *, box=None):
+        calls.append((crop.size, box))
+        left, top, right, bottom = box
+        mask = np.zeros((crop.height, crop.width), dtype=np.bool_)
+        start = 0 if len(calls) == 1 or not resolve_after_expansion else left - 4
+        mask[top:bottom, start:right] = True
+        return Candidate(mask, .9, "SAM3 box prompt", "spatial")
+
+    monkeypatch.setattr(instance._spatial_backend, "segment", segment)
+    result = instance.spatial(image, [], box=(30, 20, 50, 35))
+    assert calls[:2] == [((28, 23), (4, 4, 24, 19)), ((36, 31), (8, 8, 28, 23))]
+    expected = np.zeros((80, 100), dtype=np.bool_)
+    if resolve_after_expansion:
+        assert len(calls) == 2
+        expected[20:35, 26:50] = True
+    else:
+        assert calls[-1] == ((100, 80), (30, 20, 50, 35))
+        assert len(calls) == 4
+        expected[20:35, :50] = True
+    np.testing.assert_array_equal(result.mask, expected)
+
+
 def run_review(monkeypatch, commands, collect_points, spatial, draw=None):
     combined = np.ones((8, 8), dtype=np.bool_)
     replies = iter(commands)

@@ -218,7 +218,7 @@ def test_cli_restores_draft_without_rerunning_predictions_and_clears_it_on_accep
 
     monkeypatch.setattr(annotate, "Sam3ImageBackend", Backend)
     monkeypatch.setattr(annotate, "show_tool_review", lambda *_: None)
-    commands = iter(["g 0 0", "g 3 1", "brush 0 erase 1 4,4", "lock 3", "s"])
+    commands = iter(["g 0 0", "g 1 3", "brush 0 erase 1 4,4", "lock 3", "s"])
     monkeypatch.setattr("builtins.input", lambda _: next(commands))
     annotate.main()
     draft = state_path(Path("image_review.jsonl"), "image")
