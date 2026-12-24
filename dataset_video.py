@@ -13,7 +13,7 @@ import numpy as np
 from annotations import parse_bool, read_csv, source_video_id
 from dataset_schema import ImageRecord, ObjectRecord
 from masks import load_mask_bundle, mask2xywh
-from video_data import VideoLog, accepted_frame_runs, resolve_path
+from video_data import VideoLog, accepted_frame_runs, frame_tools, resolve_path, video_tools
 
 
 def build_video_rows(
@@ -50,7 +50,8 @@ def build_video_rows(
         )
         accepted_count = sum(
             frame.get("Review Status") == "accepted"
-            and log.decisions.get(frame["Frame ID"]) == "accepted"
+            and all(log.decisions.get(annotation["Frame ID"]) == "accepted"
+                    for _, annotation in frame_tools(video, frame))
             for frame in by_video[video_id]
         )
         selected_count = sum(map(len, runs))
@@ -61,35 +62,40 @@ def build_video_rows(
             for frame in run:
                 mask_path = resolve_path(root, frame["Mask Path"])
                 bundle = load_mask_bundle(mask_path)
-                visibility = frame["Visibility"]
+                annotations = frame_tools(video, frame)
                 objects: list[ObjectRecord] = []
-                if visibility != "absent":
-                    positive = bool(len(bundle.masks))
-                    box = mask2xywh(bundle.masks[0]) if positive else None
-                    confidence = float(frame["Annotation Confidence"])
+                for tool, annotation in annotations:
+                    visibility = annotation["Visibility"]
+                    if visibility == "absent":
+                        continue
+                    identity = f"tool-{tool['Tool ID']}"
+                    positive = visibility in {"clear", "partial", "severe"}
+                    mask_index = bundle.identities.index(identity) if positive else -1
+                    pixels = bundle.masks[mask_index] if positive else None
+                    box = mask2xywh(pixels) if pixels is not None else None
+                    confidence = float(annotation["Annotation Confidence"])
                     if not math.isfinite(confidence) or not 0 <= confidence <= 1:
                         raise ValueError(
-                            f"Invalid annotation confidence for {label}, "
-                            f"frame {frame['Frame Index']}."
+                            f"Invalid annotation confidence for {label}, frame {frame['Frame Index']}."
                         )
                     objects.append(
                         ObjectRecord(
-                            instance_id=f"tool-{video['Tool ID']}",
-                            track_id=f"tool-{video['Tool ID']}",
-                            area=float(np.count_nonzero(bundle.masks)) if positive else 0.0,
+                            instance_id=identity,
+                            track_id=identity,
+                            area=float(np.count_nonzero(pixels)) if pixels is not None else 0.0,
                             bbox=box or [0, 0, 0, 0],
                             category=-1,
-                            tool_name=video["Tool Name"],
-                            tool_class=video["Tool Class"],
-                            tool_id=video["Tool ID"],
+                            tool_name=tool["Tool Name"],
+                            tool_class=tool["Tool Class"],
+                            tool_id=tool["Tool ID"],
                             mask_path=str(mask_path),
-                            mask_index=int(frame["Mask Index"]),
+                            mask_index=mask_index,
                             annotation_confidence=confidence,
                             visibility=visibility,
-                            mask_valid=parse_bool(frame["Mask Valid"]),
-                            class_valid=parse_bool(frame["Class Valid"]),
-                            base_valid=parse_bool(frame["Base Valid"]),
-                            visible=parse_bool(frame["Visible"]),
+                            mask_valid=parse_bool(annotation["Mask Valid"]),
+                            class_valid=parse_bool(annotation["Class Valid"]),
+                            base_valid=parse_bool(annotation["Base Valid"]),
+                            visible=parse_bool(annotation["Visible"]),
                             preferred_track=False,
                         )
                     )
@@ -101,7 +107,7 @@ def build_video_rows(
                         image_id=frame["Frame ID"],
                         height=int(video["Height"]),
                         width=int(video["Width"]),
-                        tool_ids=[video["Tool ID"]],
+                        tool_ids=[tool["Tool ID"] for tool in video_tools(video)],
                         sample_id="",
                         capture_session_id=video["Capture Session ID"],
                         source_type="video",
@@ -111,7 +117,10 @@ def build_video_rows(
                         timestamp_seconds=float(frame["Timestamp Seconds"]),
                         mask_bundle_path=str(mask_path),
                         base_eligible=(
-                            visibility in {"clear", "partial", "absent"}
+                            all(
+                                annotation["Visibility"] in {"clear", "partial", "absent"}
+                                for _, annotation in annotations
+                            )
                             and not (bundle.ignore is not None and bundle.ignore.any())
                         ),
                         objects=objects,

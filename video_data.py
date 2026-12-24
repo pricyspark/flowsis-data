@@ -1,4 +1,4 @@
-"""Single-tool video intake, timestamp-preserving extraction, and frame storage."""
+"""Video intake, timestamp-preserving extraction, and frame storage."""
 
 from __future__ import annotations
 
@@ -9,8 +9,9 @@ import hashlib
 import json
 import math
 from pathlib import Path
-from typing import TypeAlias
+from typing import TypeAlias, cast
 from uuid import uuid4
+from urllib.parse import quote
 
 import numpy as np
 from numpy.typing import NDArray
@@ -27,7 +28,7 @@ from annotations import (
     tool_metadata,
     write_csv,
 )
-from masks import load_mask_bundle, mask2xywh, save_mask_bundle
+from masks import load_mask_bundle, mask2xywh, mask_overlap, save_mask_bundle
 
 Mask: TypeAlias = NDArray[np.bool_]
 AcceptedVersion: TypeAlias = tuple[str, str, str, str, str]
@@ -286,9 +287,139 @@ class VideoLog:
         self.append(key, decision or "pending", **details)
 
 
+# Shared extraction fields are stored once. Each declared tool has its own
+# mask, visibility, anchor and review decision on the physical frame.
+TRACK_FIELDS = tuple(
+    field
+    for field in FRAME_FIELDS
+    if field not in {
+        "Video Number", "Frame Index", "Timestamp Seconds", "Filepath",
+        "Video ID", "Frame ID", "Frame SHA256", "Tool Annotations",
+    }
+)
+TOOL_FIELDS = ("Tool ID", "Tool Class", "Tool Name", "Manufacturer", "Confidence")
+
+
+def video_tools(video: dict[str, str]) -> list[dict[str, str]]:
+    if not video.get("Tool Metadata"):
+        return [video]
+    tools = json.loads(video["Tool Metadata"])
+    if (
+        not isinstance(tools, list)
+        or len(tools) < 2
+        or any(
+            not isinstance(tool, dict)
+            or set(tool) != set(TOOL_FIELDS)
+            or any(not isinstance(value, str) for value in tool.values())
+            or not tool["Tool ID"].strip()
+            for tool in tools
+        )
+        or len({tool["Tool ID"] for tool in tools}) != len(tools)
+    ):
+        raise ValueError("Invalid multi-tool video declaration.")
+    return cast(list[dict[str, str]], tools)
+
+
+def track_video(video: dict[str, str], tool: dict[str, str]) -> dict[str, str]:
+    return {
+        **video,
+        **{field: tool[field] for field in TOOL_FIELDS},
+        "Video ID": f"{video['Video ID']}/tool-{quote(tool['Tool ID'], safe='')}",
+        "Tool Metadata": "",
+        "Parent Video ID": video["Video ID"],
+    }
+
+
+def tool_annotations(row: dict[str, str]) -> dict[str, dict[str, str]]:
+    annotations = json.loads(row.get("Tool Annotations") or "{}")
+    if not isinstance(annotations, dict) or any(
+        not isinstance(annotation, dict)
+        or set(annotation) - set(TRACK_FIELDS)
+        or any(not isinstance(value, str) for value in annotation.values())
+        or annotation.get("Review Status") not in {"pending", "accepted", "rejected"}
+        for annotation in annotations.values()
+    ):
+        raise ValueError(f"Invalid tool annotations for frame {row['Frame ID']}.")
+    return cast(dict[str, dict[str, str]], annotations)
+
+
+def frame_review_status(annotations: dict[str, dict[str, str]], tool_count: int) -> str:
+    statuses = [annotation["Review Status"] for annotation in annotations.values()]
+    if "rejected" in statuses:
+        return "rejected"
+    if len(statuses) == tool_count and all(status == "accepted" for status in statuses):
+        return "accepted"
+    return "pending"
+
+
+def track_frame(row: dict[str, str], track: dict[str, str]) -> dict[str, str]:
+    result = {
+        **row,
+        **dict.fromkeys(TRACK_FIELDS, ""),
+        **tool_annotations(row).get(track["Tool ID"], {}),
+    }
+    result.update(
+        {
+            "Video ID": track["Video ID"],
+            "Frame ID": f"{track['Video ID']}:{row['Frame Index']}",
+            "Tool Annotations": "",
+            "Review Status": result["Review Status"] or "pending",
+        }
+    )
+    return result
+
+
+def frame_tools(
+    video: dict[str, str], row: dict[str, str]
+) -> list[tuple[dict[str, str], dict[str, str]]]:
+    """Return metadata and annotation for each physical tool on a frame."""
+    if not video.get("Tool Metadata"):
+        return [(video, row)]
+    return [
+        (tool, track_frame(row, track_video(video, tool)))
+        for tool in video_tools(video)
+    ]
+
+
+def frame_mask_bundle(
+    root: Path, video: dict[str, str], row: dict[str, str]
+) -> tuple[Mask, list[str]]:
+    shape = (int(video["Height"]), int(video["Width"]))
+    masks, identities = [], []
+    for tool, annotation in frame_tools(video, row):
+        mask = read_mask(root, annotation, shape)
+        if mask.any():
+            masks.append(mask)
+            identities.append(f"tool-{tool['Tool ID']}")
+    return (
+        np.stack(masks) if masks else np.zeros((0, *shape), dtype=np.bool_),
+        identities,
+    )
+
+
+def multi_acceptance_matches(
+    root: Path, video: dict[str, str], row: dict[str, str], log: VideoLog
+) -> bool:
+    return all(
+        annotation["Review Status"] == "accepted"
+        and log.decisions.get(annotation["Frame ID"]) == "accepted"
+        and log.acceptance_matches(root, video, annotation)
+        for _, annotation in frame_tools(video, row)
+    )
+
+
 def prepare_videos(args: argparse.Namespace) -> None:
     import av
 
+    declared = getattr(args, "tool_ids", None)
+    if declared and (len(declared) < 2 or len(set(declared)) != len(declared)):
+        raise ValueError("--tool-ids requires at least two distinct physical Tool IDs.")
+    if declared and args.tool_id:
+        raise ValueError("Use either --tool-id or --tool-ids.")
+    declared_tools = (
+        [tool_metadata(args.image_object_manifest, tool_id) for tool_id in declared]
+        if declared else None
+    )
     root = args.manifest.parent.resolve()
     videos = read_csv(args.manifest) if args.manifest.is_file() else []
     numbers = video_numbers(args.manifest, videos)
@@ -317,17 +448,51 @@ def prepare_videos(args: argparse.Namespace) -> None:
         if target_id and video_id != target_id:
             continue
         parts = source.relative_to(args.video_dir).parts
-        tool_id = args.tool_id or (parts[0] if len(parts) > 1 else "")
-        if not tool_id:
-            raise ValueError("Put videos under videos/<Tool ID>/ or supply --tool-id.")
-        metadata = tool_metadata(args.image_object_manifest, tool_id)
-        if existing and any(
-            existing.get(field) != metadata[field]
-            for field in ("Tool ID", "Tool Class", "Tool Name")
+        if (
+            declared and args.video_dir.resolve() == root / "videos"
+            and len(parts) > 1 and parts[0] != "multi"
         ):
-            raise ValueError(
-                f"{relative}: video identity disagrees with image metadata."
-            )
+            continue
+        multi_source = (
+            Path(relative).parts[:2] == ("videos", "multi") or parts[0] == "multi"
+        )
+        tools: list[dict[str, str]] | None = None
+        if multi_source or declared or (existing and existing.get("Tool Metadata")):
+            if args.tool_id:
+                raise ValueError("Use --tool-ids for multi-tool videos.")
+            if declared_tools:
+                tools = declared_tools
+            elif existing:
+                tools = [
+                    tool_metadata(args.image_object_manifest, tool["Tool ID"])
+                    for tool in video_tools(existing)
+                ]
+            else:
+                print(f"Skipping undeclared multi-tool video {relative}; supply --tool-ids.")
+                continue
+            if existing and (
+                not existing.get("Tool Metadata")
+                or {
+                    tool["Tool ID"]: (tool["Tool Class"], tool["Tool Name"])
+                    for tool in video_tools(existing)
+                } != {
+                    tool["Tool ID"]: (tool["Tool Class"], tool["Tool Name"])
+                    for tool in tools
+                }
+            ):
+                raise ValueError(f"{relative}: video tool declarations disagree with saved metadata.")
+            metadata = dict.fromkeys(TOOL_FIELDS, "")
+            metadata["Tool Metadata"] = json.dumps(tools)
+        else:
+            tool_id = args.tool_id or (parts[0] if len(parts) > 1 else "")
+            if not tool_id:
+                raise ValueError("Put videos under videos/<Tool ID>/ or supply --tool-id.")
+            metadata = tool_metadata(args.image_object_manifest, tool_id)
+            if existing and any(
+                existing.get(field) != metadata[field]
+                for field in ("Tool ID", "Tool Class", "Tool Name")
+            ):
+                raise ValueError(f"{relative}: video identity disagrees with image metadata.")
         digest = file_hash(source)
         if existing and existing.get("Source SHA256") != digest and not args.reextract:
             raise ValueError(
@@ -349,11 +514,22 @@ def prepare_videos(args: argparse.Namespace) -> None:
             numbers = video_numbers(args.manifest, videos)
             video["Video Number"] = str(numbers[video_id])
         video["Manufacturer"] = metadata["Manufacturer"]
+        if tools is not None:
+            fresh = {tool["Tool ID"]: tool for tool in tools}
+            video["Tool Metadata"] = json.dumps(
+                [fresh[tool["Tool ID"]] for tool in video_tools(video)]
+            )
         label = f"Video {video['Video Number']} ({relative})"
         old_frames = [row for row in frames if row["Video ID"] == video_id]
         previous_filepaths = {row["Filepath"] for row in old_frames}
         if args.reextract:
             for row in old_frames:
+                if video.get("Tool Metadata"):
+                    for _, annotation in frame_tools(video, row):
+                        log.append(annotation["Frame ID"], "pending", action="reextract")
+                        for field in ("Mask Path", "Anchor Path"):
+                            if annotation.get(field):
+                                resolve_path(root, annotation[field]).unlink(missing_ok=True)
                 log.append(row["Frame ID"], "pending", action="reextract")
                 for field in ("Mask Path", "Anchor Path"):
                     if row.get(field):
@@ -564,6 +740,44 @@ def validate_video_frames(
     check_files: bool = True,
     check_masks: bool = True,
 ) -> None:
+    if video.get("Tool Metadata"):
+        tools = video_tools(video)
+        ids = {tool["Tool ID"] for tool in tools}
+        for row in frames:
+            if (
+                row["Video ID"] != video["Video ID"]
+                or row["Frame ID"] != f"{video['Video ID']}:{row['Frame Index']}"
+            ):
+                raise ValueError("Frame identity disagrees with its video.")
+            annotations = tool_annotations(row)
+            if set(annotations) - ids:
+                raise ValueError("Frame has annotations for an undeclared tool.")
+            if row.get("Review Status") != frame_review_status(annotations, len(tools)):
+                raise ValueError("Frame review status disagrees with its tool annotations.")
+        for index, tool in enumerate(tools):
+            track = track_video(video, tool)
+            validate_video_frames(
+                root, track, [track_frame(row, track) for row in frames],
+                check_files=check_files and index == 0, check_masks=check_masks,
+            )
+        if check_masks:
+            for row in frames:
+                if row.get("Review Status") != "accepted":
+                    continue
+                if not row.get("Mask Path") or not all(
+                    parse_bool(row.get(field)) for field in ("Reviewed", "Annotation Complete")
+                ):
+                    raise ValueError("Accepted multi-tool frame has incomplete annotation metadata.")
+                masks, identities = frame_mask_bundle(root, video, row)
+                bundle = load_mask_bundle(resolve_path(root, row["Mask Path"]))
+                if (
+                    bundle.identities != tuple(identities)
+                    or not np.array_equal(bundle.masks, masks)
+                    or mask_overlap(bundle.masks).any()
+                    or (bundle.ignore is not None and bundle.ignore.any())
+                ):
+                    raise ValueError("Combined frame bundle disagrees with tool annotations.")
+        return
     for field in (
         "Video ID",
         "Tool ID",
@@ -684,7 +898,10 @@ def accepted_frame_runs(
     for row in ordered:
         if (
             row.get("Review Status") != "accepted"
-            or log.decisions.get(row["Frame ID"]) != "accepted"
+            or any(
+                log.decisions.get(annotation["Frame ID"]) != "accepted"
+                for _, annotation in frame_tools(video, row)
+            )
         ):
             current = []
             continue
@@ -706,9 +923,19 @@ def accepted_frame_runs(
         )
         for row in ordered
     ]
+    if video.get("Tool Metadata"):
+        for row in checked:
+            if row["Frame ID"] not in selected_ids:
+                row["Tool Annotations"] = ""
     validate_video_frames(root, video, checked, check_files=False)
     for row in selected:
-        log.validate_acceptance(root, video, row)
+        if video.get("Tool Metadata"):
+            if not multi_acceptance_matches(root, video, row, log):
+                raise ValueError(
+                    f"Accepted multi-tool frame {row['Frame Index']} changed since acceptance."
+                )
+        else:
+            log.validate_acceptance(root, video, row)
         image = read_frame(root, row)
         if image.size != (int(video["Width"]), int(video["Height"])):
             raise ValueError(f"Dimensions disagree for frame {row['Frame Index']}.")

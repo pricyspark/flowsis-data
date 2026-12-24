@@ -276,12 +276,23 @@ def validate_references(
                 raise Conflict(
                     f"Frame {video_id}/{frame_index}: missing Filepath {filepath}."
                 )
-            for field in ("Mask Path", "Anchor Path"):
-                path = row.get(field, "").strip()
-                if path and safe_path(path) not in files:
-                    raise Conflict(
-                        f"Frame {video_id}/{frame_index}: missing {field} {path}."
-                    )
+            try:
+                annotations = json.loads(row.get("Tool Annotations") or "{}")
+                if not isinstance(annotations, dict) or any(
+                    not isinstance(value, dict)
+                    or any(not isinstance(field, str) for field in value.values())
+                    for value in annotations.values()
+                ):
+                    raise ValueError
+            except ValueError:
+                raise Conflict(f"Frame {video_id}/{frame_index}: invalid tool annotations.") from None
+            for annotation in [row, *annotations.values()]:
+                for field in ("Mask Path", "Anchor Path"):
+                    path = annotation.get(field, "").strip()
+                    if path and safe_path(path) not in files:
+                        raise Conflict(
+                            f"Frame {video_id}/{frame_index}: missing {field} {path}."
+                        )
     if "image_manifest.csv" not in files:
         return
     fields, images = csv_rows(

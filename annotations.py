@@ -61,7 +61,7 @@ IMAGE_OBJECT_FIELDS = (
 VIDEO_MANIFEST_FIELDS = (
     "Tool ID", "Tool Class", "Tool Name", "Manufacturer", "Confidence", "Video Number", "Video ID", "Filepath",
     "FPS", "Frame Count", "Width", "Height", CAPTURE_SESSION_FIELD, "Condition",
-    "Source SHA256", "Extraction ID", "Extraction Complete",
+    "Source SHA256", "Extraction ID", "Extraction Complete", "Tool Metadata",
 )
 VIDEO_FRAME_FIELDS = (
     "Video Number",
@@ -87,6 +87,7 @@ VIDEO_FRAME_FIELDS = (
     "Video ID",
     "Frame ID",
     "Frame SHA256",
+    "Tool Annotations",
 )
 
 def parse_bool(value: object, *, default: bool = False) -> bool:

@@ -20,7 +20,8 @@ from annotations import atomic_write_text, read_csv
 from masks import load_mask_bundle
 from video_annotation import VideoReviewer, frame_ranges
 from video_backend import Sam3VideoBackend
-from video_data import file_hash, resolve_path, select_videos
+from video_data import file_hash, resolve_path, select_videos, video_tools, track_video, track_frame
+from multi_video_review import MultiToolVideoReviewer
 
 
 def run_batch(
@@ -60,12 +61,24 @@ def run_batch(
     )
     report: list[dict[str, object]] = []
     report_path = root / "batch_propagation_report.json"
-    for number, video in selected:
+    tracks = [
+        (number, video, tool)
+        for number, video in selected
+        if not (getattr(args, "multi_tool", False) and not video.get("Tool Metadata"))
+        and not (getattr(args, "single_tool", False) and video.get("Tool Metadata"))
+        for tool in video_tools(video)
+        if not getattr(args, "tool_id", None) or tool["Tool ID"] == args.tool_id
+    ]
+    for number, video, tool in tracks:
         started = perf_counter()
+        multi = bool(video.get("Tool Metadata"))
         rows = sorted(
             (row for row in all_frames if row["Video ID"] == video["Video ID"]),
             key=lambda row: int(row["Frame Index"]),
         )
+        if multi:
+            track = track_video(video, tool)
+            rows = [track_frame(row, track) for row in rows]
         before = {index for index, row in enumerate(rows) if row.get("Mask Path")}
         result: dict[str, object] = {
             "video_id": video["Video ID"],
@@ -78,6 +91,8 @@ def run_batch(
                 else "No unreviewed frames after the last anchor."
             ),
         }
+        if multi:
+            result["tool_id"] = tool["Tool ID"]
         backend = Sam3VideoBackend(args.model, device, args.threshold)
         reviewer = None
         written: set[int] = set()
@@ -119,7 +134,11 @@ def run_batch(
                         raise ValueError(
                             "Source MP4 changed; reextract before propagating."
                         )
-                    reviewer = VideoReviewer(args, video, all_frames, backend)
+                    if multi:
+                        reviewer = MultiToolVideoReviewer(args, video, all_frames, backend, number, tool)
+                        rows = reviewer.frames
+                    else:
+                        reviewer = VideoReviewer(args, video, all_frames, backend)
                     print(
                         f"Starting from saved anchor {anchor_index}.",
                         flush=True,

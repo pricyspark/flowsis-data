@@ -23,10 +23,11 @@ from annotations import (
     write_csv,
 )
 from image_review import Candidate
+from image_local_edit import coordinates
 from image_refinement import refine_tool, tool_crop
 from masks import load_mask_bundle, save_mask_bundle
 from video_backend import Sam3VideoBackend
-from video_history import VideoCommandUndo, VideoViewState
+from video_history import VideoCommandUndo, VideoViewState, file_signature
 from video_data import (
     FRAME_FIELDS,
     Mask,
@@ -40,6 +41,8 @@ from video_data import (
     select_videos,
     validate_video_frames,
     video_numbers,
+    video_tools,
+    frame_tools,
 )
 from video_ui import (
     collect_clicks,
@@ -47,6 +50,7 @@ from video_ui import (
     save_contact_sheet,
     select_region,
     show_frame,
+    save_frame_view,
 )
 
 
@@ -121,6 +125,12 @@ class VideoReviewer:
         self.click_history: dict[
             tuple[int, tuple[int, int, int, int] | None], list[tuple[float, float, int]]
         ] = {}
+        self.file_review = bool(getattr(args, "file_review", False))
+        self.switch_tool: str | None = None
+        self.switch_frame = 0
+        self.initial_frame: int | None = None
+        self._rendered_state: tuple[object, ...] | None = None
+        self._rendered_candidates: list[Candidate] | None = None
         self._undo: VideoCommandUndo | None = None
         self._pending_undo: VideoCommandUndo | None = None
 
@@ -319,6 +329,11 @@ class VideoReviewer:
             **details,
         )
 
+    def preview_context(
+        self, image: Image.Image, index: int, mask: Mask,
+    ) -> tuple[Image.Image, str, dict[str, object]] | None:
+        return None
+
     def preview(self, start: int, stop: int) -> Path:
         self.check_range(start, stop)
         self.backend.release()
@@ -333,6 +348,7 @@ class VideoReviewer:
         for first in range(start, stop + 1, 12):
             indices = list(range(first, min(stop + 1, first + 12)))
             items: list[tuple[Image.Image, str]] = []
+            overview_items: list[tuple[Image.Image, str]] = []
             inspected: dict[int, str] = {}
             page = f"{indices[0]:06d}-{indices[-1]:06d}.png"
             for index in indices:
@@ -350,11 +366,17 @@ class VideoReviewer:
                     thumbnail = render_preview(
                         image, mask, bounds, self.args.preview_size
                     )
+                    context = self.preview_context(image, index, mask)
+                extra: dict[str, object] = {}
+                if context is not None:
+                    overview, label, extra = context
+                    overview_items.append((overview, label))
+                    extra["overview_page"] = f"overview-{page}"
                 del mask
                 items.append(
                     (
                         thumbnail,
-                        f"Video {self.number} | Frame {index} | "
+                        f"Video {self.number} | Tool {self.video['Tool ID']} | Frame {index} | "
                         f"{float(row['Timestamp Seconds']):.3f}s | "
                         f"{row.get('Review Status')} | "
                         f"{'mask' if has_pixels else 'EMPTY MASK' if path else 'NO MASK'}",
@@ -370,19 +392,26 @@ class VideoReviewer:
                         "mask_sha256": digest,
                         "bounds": bounds,
                         "page": page,
+                        **extra,
                     }
                 )
             try:
                 save_contact_sheet(items, directory / page, self.args.preview_size)
+                if overview_items:
+                    save_contact_sheet(
+                        overview_items, directory / f"overview-{page}", self.args.preview_size
+                    )
             finally:
-                for thumbnail, _ in items:
+                for thumbnail, _ in items + overview_items:
                     thumbnail.close()
                 items.clear()
+                overview_items.clear()
             atomic_write_text(
                 directory / "manifest.json",
                 json.dumps(
                     {
-                        "video_id": self.video["Video ID"],
+                        "video_id": self.video.get("Parent Video ID", self.video["Video ID"]),
+                        "tool_id": self.video["Tool ID"],
                         "video_number": self.number,
                         "extraction_id": self.video["Extraction ID"],
                         "preview_size": self.args.preview_size,
@@ -722,6 +751,46 @@ class VideoReviewer:
         if self.args.auto_preview:
             self.preview(start, stop)
 
+    def review_overlays(self, index: int, mask: Mask) -> list[tuple[Mask, str]]:
+        return [(mask, f"Tool {self.video['Tool ID']} ({self.video['Tool Name']})")]
+
+    def review_directory(self) -> Path:
+        return self.args.review_preview_dir / str(self.number)
+
+    def valid_tool(self, tool_id: str) -> bool:
+        return False
+
+    def other_tool_mask(self, index: int, tool_id: str) -> Mask:
+        raise ValueError("Choose another declared tool in a multi-tool video.")
+
+    def display(
+        self, image: Image.Image, mask: Mask, title: str,
+        candidates: list[Candidate], index: int,
+    ) -> None:
+        if self.file_review:
+            directory = self.review_directory()
+            row = self.frames[index]
+            path = row.get("Mask Path")
+            state = (
+                title, self.zoom, path, row.get("Visibility"),
+                file_signature(resolve_path(self.root, path)) if path else None,
+            )
+            if (
+                state != self._rendered_state
+                or candidates is not self._rendered_candidates
+                or not (directory / "status.txt").exists()
+            ):
+                source = resolve_path(self.root, row["Filepath"])
+                save_frame_view(
+                    image, self.review_overlays(index, mask), candidates, directory,
+                    f"{title}\nSource PNG: {source}", self.zoom, self.args.preview_size,
+                )
+                self._rendered_state = state
+                self._rendered_candidates = candidates
+            print(f"{title}\nReview files: {directory.resolve()}")
+        else:
+            show_frame(image, mask, title, candidates, self.zoom)
+
     def run(self) -> bool:
         start = self.args.start_frame
         stop = (
@@ -745,6 +814,8 @@ class VideoReviewer:
             if self.args.auto_accept:
                 return True
             current = start
+        if self.initial_frame is not None:
+            current = self.initial_frame
         prompt = self.args.prompt or canonical_tool_label(
             self.video["Tool Name"], self.video["Tool Class"], self.aliases
         )
@@ -808,7 +879,7 @@ class VideoReviewer:
                     self.root, self.video, row
                 ):
                     status += " (changed/unverified)"
-                show_frame(
+                self.display(
                     image,
                     mask,
                     f"Video {self.number} | "
@@ -816,7 +887,7 @@ class VideoReviewer:
                     f"frame {current} @ {row['Timestamp Seconds']}s | {status} | "
                     f"anchor {'yes' if row.get('Anchor Path') else 'no'} | region {region}",
                     candidates,
-                    self.zoom,
+                    current,
                 )
                 if row.get("Mask Path"):
                     self.inspected[current] = file_hash(
@@ -858,6 +929,19 @@ class VideoReviewer:
                     self.discard_undo()
                     self.backend.release()
                     print(f"Finished video {self.number}. Moving to the next video.")
+                    return True
+                if command == "help":
+                    print("p [TEXT], g INDEX[,INDEX], click [reset] X,Y,LABEL, box L T R B, "
+                          "region L T R B, whole, erase-box/fill-box L T R B, "
+                          "subtract TOOL_ID, tool ID, prop, preview, accept, absent, occluded, "
+                        "reopen, jump, pending, status, undo, q. "
+                          "See README.md for details.")
+                    continue
+                if command == "tool":
+                    if not self.valid_tool(argument):
+                        raise ValueError("Select a declared tool ID.")
+                    self.switch_tool, self.switch_frame = argument, current
+                    self.discard_undo()
                     return True
                 if command == "next-video":
                     self.discard_undo()
@@ -1009,32 +1093,84 @@ class VideoReviewer:
                     )
                     candidates = []
                     continue
+                if command == "subtract":
+                    self.editable([current])
+                    updated = mask & ~self.other_tool_mask(current, argument)
+                    if not updated.any() or np.array_equal(updated, mask):
+                        raise ValueError("Subtraction must remove overlap and retain visible pixels.")
+                    self.save(
+                        current, updated, "pending", anchor=True,
+                        action="subtract", other_tool=argument,
+                    )
+                    candidates = []
+                    continue
+                if command in {"erase-box", "fill-box"}:
+                    self.editable([current])
+                    values = tuple(map(int, argument.split()))
+                    if len(values) != 4:
+                        raise ValueError("Use erase-box/fill-box L T R B in full-frame coordinates.")
+                    bounds = (values[0], values[1], values[2], values[3])
+                    merge_region(mask, mask, bounds)
+                    left, top, right, bottom = bounds
+                    updated = mask.copy()
+                    updated[top:bottom, left:right] = command == "fill-box"
+                    if not updated.any() or np.array_equal(updated, mask):
+                        raise ValueError("Edit must change the mask and retain visible pixels.")
+                    self.save(current, updated, "pending", anchor=True, action=command, region=bounds)
+                    candidates = []
+                    continue
                 if command in {"click", "box"}:
-                    if command == "click" and argument not in {"", "reset"}:
+                    if not self.file_review and command == "click" and argument not in {"", "reset"}:
                         raise ValueError(
                             "Use click to refine, or click reset to start over."
                         )
-                    reset = command == "click" and argument == "reset"
+                    reset = command == "click" and (argument == "reset" or argument.startswith("reset "))
                     view = image.crop(region) if region else image
                     view_mask = (
                         mask[region[1] : region[3], region[0] : region[2]]
                         if region
                         else mask
                     )
-                    points = (
-                        collect_clicks(
-                            view,
-                            np.zeros_like(view_mask) if reset else view_mask,
-                            (
-                                []
-                                if reset
-                                else self.click_history.get((current, region), [])
-                            ),
-                        )
-                        if command == "click"
-                        else []
+                    coordinate_prompt = self.file_review and (
+                        (command == "box" and bool(argument))
+                        or (command == "click" and argument not in {"", "reset"})
                     )
-                    box = select_region(view) if command == "box" else None
+                    if coordinate_prompt:
+                        points = []
+                        box = None
+                        if command == "click":
+                            provided = argument.removeprefix("reset").strip() if reset else argument
+                            points = (
+                                [] if reset else list(self.click_history.get((current, region), []))
+                            )
+                            new_points = [
+                                (x, y, int(label))
+                                for x, y, label in coordinates(provided, labels=True)
+                            ]
+                            if any(
+                                not (0 <= x < view.width and 0 <= y < view.height)
+                                for x, y, _ in new_points
+                            ):
+                                raise ValueError(
+                                    "Click coordinates must be inside the current repair region or frame."
+                                )
+                            points.extend(new_points)
+                        else:
+                            values = tuple(map(int, argument.split()))
+                            if len(values) != 4:
+                                raise ValueError("Use box L T R B.")
+                            box = (values[0], values[1], values[2], values[3])
+                            merge_region(view_mask, view_mask, box)
+                    else:
+                        points = (
+                            collect_clicks(
+                                view,
+                                np.zeros_like(view_mask) if reset else view_mask,
+                                [] if reset else self.click_history.get((current, region), []),
+                            )
+                            if command == "click" else []
+                        )
+                        box = select_region(view) if command == "box" else None
                     if points is None or (not points and box is None):
                         continue
                     seed = (
@@ -1188,8 +1324,9 @@ def list_videos(args: argparse.Namespace) -> None:
     print("Video  Tool  Accepted/Frames  File")
     for number, video in select_videos(args, videos):
         progress = f"{accepted[video['Video ID']]}/{video.get('Frame Count') or '?'}"
+        tool_ids = ",".join(tool["Tool ID"] for tool in video_tools(video))
         print(
-            f"{number:>5}  {video['Tool ID']:>4}  {progress:>15}  {video['Filepath']}"
+            f"{number:>5}  {tool_ids:>4}  {progress:>15}  {video['Filepath']}"
         )
 
 
@@ -1210,14 +1347,26 @@ def annotate_videos(args: argparse.Namespace) -> None:
         print(f"SAM3 device: {device}.", flush=True)
     backend = Sam3VideoBackend(args.model, device, args.threshold)
     for number, video in select_videos(args, videos):
+        multi = bool(video.get("Tool Metadata"))
+        if (getattr(args, "multi_tool", False) and not multi) or (
+            getattr(args, "single_tool", False) and multi
+        ):
+            continue
+        tool_ids = [tool["Tool ID"] for tool in video_tools(video)]
+        if getattr(args, "tool_id", None) and args.tool_id not in tool_ids:
+            continue
         print(
-            f"Opening {video['Filepath']} (Video {number}, Tool {video['Tool ID']}).",
+            f"Opening {video['Filepath']} (Video {number}, Tools {', '.join(tool_ids)}).",
             flush=True,
         )
         root = args.manifest.parent.resolve()
         if file_hash(resolve_path(root, video["Filepath"])) != video["Source SHA256"]:
             raise ValueError("Source MP4 changed; reextract before annotating.")
-        if not VideoReviewer(args, video, all_frames, backend).run():
+        if video.get("Tool Metadata"):
+            from multi_video_review import review_multi_video
+            if not review_multi_video(args, video, all_frames, backend, number):
+                return
+        elif not VideoReviewer(args, video, all_frames, backend).run():
             return
     print("No more selected videos.")
 
@@ -1235,6 +1384,17 @@ def verify_videos(args: argparse.Namespace) -> None:
         selected = [row for row in frames if row["Video ID"] == video["Video ID"]]
         validate_video_frames(args.manifest.parent.resolve(), video, selected)
         for row in selected:
+            if video.get("Tool Metadata"):
+                for tool, annotation in frame_tools(video, row):
+                    if annotation["Review Status"] == "accepted" and (
+                        log.decisions.get(annotation["Frame ID"]) != "accepted"
+                        or not log.acceptance_matches(args.manifest.parent.resolve(), video, annotation)
+                    ):
+                        raise ValueError(
+                            f"Review log or mask differs for video {number}, "
+                            f"frame {row['Frame Index']}, tool {tool['Tool ID']}."
+                        )
+                continue
             if (
                 row.get("Review Status") == "accepted"
                 and log.decisions.get(row["Frame ID"]) != "accepted"
@@ -1254,7 +1414,7 @@ def add_video_commands(
     commands: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
     prepare = commands.add_parser(
-        "prepare-videos", help="Extract single-tool MP4s into individual PNG frames."
+        "prepare-videos", help="Extract MP4s into individual PNG frames."
     )
     review = commands.add_parser(
         "videos",
@@ -1295,12 +1455,39 @@ def add_video_commands(
         "--tool-id",
         help="Explicit known physical tool ID when videos are not in ID subfolders.",
     )
+    prepare.add_argument(
+        "--tool-ids", nargs="+",
+        help="Declare known tools for multi-tool videos in the selected video directory.",
+    )
     prepare.add_argument("--capture-session-id", default="")
     prepare.add_argument("--condition", default="")
     prepare.add_argument(
         "--reextract",
         action="store_true",
         help="Invalidate existing masks/review and replace extracted frames.",
+    )
+    view = review.add_mutually_exclusive_group()
+    view.add_argument(
+        "--file-review", dest="file_review", action="store_true", default=None,
+        help="Save frame and candidate previews for IDE inspection (default for multi-tool).",
+    )
+    view.add_argument(
+        "--live-review", dest="file_review", action="store_false",
+        help="Use the interactive window for the active tool.",
+    )
+    review.add_argument(
+        "--review-preview-dir", type=Path, default=Path("mask-review/videos"),
+        help="Local directory for the file review's current previews.",
+    )
+    review.add_argument(
+        "--tool-id", help="Open only videos containing this physical tool; start on its track."
+    )
+    tool_filter = review.add_mutually_exclusive_group()
+    tool_filter.add_argument(
+        "--multi-tool", action="store_true", help="Review only multi-tool videos."
+    )
+    tool_filter.add_argument(
+        "--single-tool", action="store_true", help="Review only single-tool videos."
     )
     review.add_argument("--model", default="facebook/sam3")
     review.add_argument(

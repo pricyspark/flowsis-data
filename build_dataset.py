@@ -170,6 +170,23 @@ def build_rows(
                 )
             )
             continue
+        # A reviewed video frame may contain both visible and explicitly absent tools.
+        # Keep all declared identities for split grouping and build objects for visible masks.
+        declared_tool_ids = sorted({obj["Tool ID"] for obj in instances})
+        if video_id:
+            if len(declared_tool_ids) != len(instances):
+                raise ValueError(f"Duplicate Tool ID within video frame: {image_id}")
+            absent = [obj for obj in instances if obj.get("Visibility") == "absent"]
+            if any(
+                not parse_bool(obj.get("Annotation Complete"))
+                or not parse_bool(obj.get("Reviewed"))
+                or parse_bool(obj.get("Mask Valid"))
+                or parse_bool(obj.get("Visible"))
+                or obj.get("Mask Index") != "-1"
+                for obj in absent
+            ):
+                raise ValueError(f"Invalid absent tool annotation for {image_id}.")
+            instances = [obj for obj in instances if obj.get("Visibility") != "absent"]
         # Never turn a partially labelled image into a background training sample.
         if not instances or any(
             not parse_bool(obj.get("Annotation Complete")) for obj in instances
@@ -265,7 +282,7 @@ def build_rows(
                 image_id=image_id,
                 height=height,
                 width=width,
-                tool_ids=tool_ids,
+                tool_ids=declared_tool_ids if video_id else tool_ids,
                 sample_id=sample_id,
                 capture_session_id=image["Capture Session ID"],
                 objects=row_objects,

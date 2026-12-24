@@ -1432,7 +1432,7 @@ bundles remain readable for inspection, but verification now reports them as
 invalid and they must be reannotated before use under this policy. The version-2
 NPZ layout and CSV columns remain unchanged.
 
-### Single-tool video prototype
+### Video annotation
 
 Place originals in `data/raw-videos/<Tool ID>/`, then run `python video_convert.py`.
 The first-frame preview lets you rotate with `r`/`l`, accept with `a`/Enter,
@@ -1467,12 +1467,12 @@ can override the default directories.
 See [marker detection experiments](marker_detection_experiments.md) for the
 tested approaches, known limitations, and suggested follow-up tests.
 
-Each video must contain at most the one known physical instrument, already
-identified in `image_object_manifest.csv`. The tool can be absent or fully
-occluded in individual frames. Conflicting image class/name metadata is reported
-for correction; identification confidence uses the lowest existing confidence
-for that physical tool. Files directly in `videos/` require an explicit
-`--tool-id` during preparation.
+Each video contains one or more known physical instruments, already identified
+in `image_object_manifest.csv`. Individual tools can be absent or fully occluded
+in any frame. Conflicting image class/name metadata is reported for correction,
+and identification confidence uses the lowest existing confidence for each tool.
+Single-tool files directly in `videos/` require an explicit `--tool-id` during
+preparation. Multi-tool videos use an explicit declaration as described below.
 
 Update the environment to install PyAV, then extract every frame:
 
@@ -1494,10 +1494,9 @@ Two CSVs are authoritative:
 
 | Manifest | Rows and fields |
 | --- | --- |
-| `video_manifest.csv` | One row per MP4: Tool ID/class/name/confidence, Video ID, source Filepath, FPS, actual decoded Frame Count, Width/Height, Capture Session ID, Condition, source SHA256, Extraction ID, and Extraction Complete. |
-| `video_frame_manifest.csv` | One row per frame, starting with Video Number, zero-based Frame Index, Review Status, and optional Anchor Path. Timing, image/mask paths, bounding box, visibility, and annotation flags follow; Video ID, Frame ID, and PNG SHA256 are last. Tool identity comes from the video row. |
+| `video_manifest.csv` | One row per MP4: tool metadata, Video ID, source Filepath, FPS, actual decoded Frame Count, Width/Height, Capture Session ID, Condition, source SHA256, Extraction ID, and Extraction Complete. For multi-tool videos, the `Tool Metadata` column stores the list of declared tools. |
+| `video_frame_manifest.csv` | One row per frame, starting with Video Number, zero-based Frame Index, Review Status, and optional Anchor Path. Timing, image/mask paths, bounding box, visibility, annotation flags, Video ID, Frame ID, and PNG SHA256 follow. For multi-tool frames, `Tool Annotations` stores per-tool mask and anchor paths, visibility, and review metadata. |
 
-There is no separate video object manifest in this single-tool prototype.
 `Extraction Complete` must be true before annotation. Extracted frames initially
 have blank annotation fields and pending review status. Capture sessions default
 to distinct video session IDs; use `--capture-session-id` during preparation or
@@ -1538,7 +1537,114 @@ Reviewers print a short command hint when opening an image or video, rather than
 repeating the full command list at every prompt. Refer to the command tables in
 this README for syntax and less common operations.
 
-The reviewer shows one frame with a green current mask, plus numbered text
+#### Multi-tool video review (saved files by default)
+
+Put converted multi-tool captures in `data/videos/multi/<setup>/`. Raw videos
+can use the same layout under `data/raw-videos/multi/<setup>/`, since conversion
+preserves relative paths. Group clips with the same declared tools in a folder.
+
+```shell
+python annotate.py prepare-videos --video-dir videos/multi/setup-001 --tool-ids 12 13
+python annotate.py list-videos
+python annotate.py videos --multi-tool --video 26
+```
+
+Replace the example folder, video number, and Tool IDs with the actual values.
+Preparation extracts frames once and stores the declarations for subsequent runs.
+Undeclared videos under `videos/multi/` are skipped until a tool set is supplied.
+Use the scoped `--video-dir` for each setup to declare the intended clips.
+
+Each tool has independent masks, correction anchors, visibility, and acceptance
+history. Switch tools at the current frame with `tool 13`, or use
+`--tool-id 13` to start on that tool. The terminal reports progress for all
+declared tools.
+
+Open the printed directory, normally `mask-review/videos/<video number>/`,
+in your IDE. Files update after each command.
+
+- `overview.png` shows all current tool overlays, numbered according to the
+  tool panels. Red denotes pixels claimed by multiple tools.
+- `tool-0.png`, `tool-1.png`, etc. show original-pixel mask crops.
+  `status.txt` identifies the physical Tool IDs, active tool, review status,
+  visibility, source frame PNG, and crop coordinates.
+- `candidates.png` and `candidate-0.png`, `candidate-1.png`, etc. show
+  numbered text proposals after `p`. Inspect them before grouping with `g`.
+
+Ordinary navigation, text prompting, propagation, previews, and acceptance
+use terminal commands and saved files. Bare `click`, `box`, and `region`
+open a mouse editor on demand. Numeric click and box prompts are also supported
+in file review. Click labels are 1 for foreground and 0 for background.
+Coordinates use original frame pixels, or repair-region-relative pixels when
+a region is active for click and box prompts. Add the crop origin from
+`status.txt` when using a cropped panel.
+
+| Command | Action |
+| --- | --- |
+| `tool 13` | Switch to the declared Tool ID 13 at the current frame. |
+| `p [TEXT]`, `g 0,2` | Generate and inspect proposals, then group selected fragments into the active tool's mask and save an anchor. |
+| `click 420,510,1 500,525,0` | Refine with numeric foreground/background clicks. Use `click reset X,Y,LABEL ...` to start from an empty mask. |
+| `box 300 400 800 900` | Segment using a pixel-coordinate box. |
+| `erase-box 300 400 800 900` / `fill-box 300 400 800 900` | Remove/add pixels in a full-frame rectangle and inspect the correction. |
+| `subtract 12` | Remove pixels claimed by Tool 12 from the active tool's mask. |
+| `prop forward 100` | Propagate the active tool across the next 100 frames. |
+| `preview 0 100` | Save active-tool crop sheets and combined overview sheets with frame indices and overlap counts. |
+| `accept 0 100` | Accept the active tool's previewed masks. Use `absent` or `occluded` explicitly for empty frames. |
+| `status`, `pending`, `jump FRAME`, `undo` | Inspect progress, navigate the active track, or undo its last command. |
+| `next-video`, `q` | Leave this video or exit, retaining saved work. |
+
+For example, seed Tool 12 at frame 0, then track and inspect its range.
+Switch to Tool 13 at frame 0 and repeat.
+
+```text
+jump 0
+p
+g 0
+prop forward 100
+preview 0 100
+accept 0 100
+jump 0
+tool 13
+p
+g 1
+prop forward 100
+preview 0 100
+accept 0 100
+```
+
+Choose candidate indices from the saved proposals. Both tools may appear in
+each prompt's results, especially if their classes match. Inspect the combined
+sheets for identity swaps and overlap. Correct ownership with clicks, rectangle
+edits, or `subtract`. Acceptance rejects overlap with already accepted tools.
+Use `reopen START END` on the appropriate track before changing reviewed masks.
+
+A physical frame is accepted once every declared tool is accepted, including
+explicitly absent or occluded tools. A rejected tool makes the frame ineligible
+for export. Range snapshots for multi-tool videos default to
+`mask-review/videos/snapshots/<video number>/`. Their manifests record the
+per-tool mask versions. Use `--auto-preview` to generate sheets after propagation.
+These preview files are local. Track masks, anchors, review states and combined
+final bundles are saved with the dataset. Candidate proposals and click markers
+are session-local.
+
+After saving an anchor for each tool, you can run the existing headless batch
+helper to propagate their remaining pending frames.
+
+```shell
+python -u batch_propagate_videos.py --multi-tool --video 26 --auto-preview
+```
+
+The helper processes each tool independently and preserves reviewed frames.
+After review, run `python annotate.py verify-videos --video 26`. The shared
+dataset builder and legacy video training export use the combined bundles with
+stable physical instance IDs and a shared frame sequence.
+
+For single-tool videos, pass `--file-review` to use the same saved-file views.
+Pass `--live-review` for a live active-tool window. The following command
+reference applies to the active tool.
+
+#### Video review commands
+
+The live reviewer shows one frame with a green current mask, plus numbered text
 candidates when requested. The frame view and saved previews zoom to a padded
 crop around the mask/candidates by default; frames without a visible mask use
 the full view. Use `view full` for context and `view crop` to restore zoom.
@@ -1759,17 +1865,19 @@ peak RAM/VRAM usage but do not impose a hard memory limit. For constrained syste
 try `python annotate.py videos --chunk-size 8 --context-frames 1`.
 
 Final masks are independent version-2 bundles at
-`masks/videos/<Video ID>/000000.npz`. A visible tool has one mask and identity
-`tool-<Tool ID>`; absent/occluded frames have empty bundles. Each PNG and NPZ can
+`masks/videos/<Video ID>/000000.npz`. Each visible tool has one mask and identity
+`tool-<Tool ID>`. Absent/occluded tools have no positive mask. For multi-tool
+videos, the final frame bundle follows the declared tool order and is assembled
+after all tools are accepted. Each PNG and NPZ can
 be loaded independently without opening the MP4. The append-only
 `video_review.jsonl` records decisions, grouping, click coordinates (relative
 to the crop when repairing a region), regions, extraction generation, and
 propagation ranges. Final masks do not retain fragments separately.
 
 `--auto-accept` is an explicit bypass for existing nonempty pending predictions;
-it does not generate missing masks or infer absence. The first version uses
-Matplotlib windows plus terminal commands, not a timeline editor. Its segmentation
-and tracker backends load `facebook/sam3` on demand.
+it does not generate missing masks or infer absence, and is available for
+single-tool videos only. The segmentation and tracker backends load
+`facebook/sam3` on demand.
 
 For combined base and temporal training, use the [shared dataset builder](#shared-image-and-video-dataset)
 below. It references the existing assets directly. To export a separate image-style
